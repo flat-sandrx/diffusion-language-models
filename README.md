@@ -8,11 +8,11 @@ Three models with the same Transformer architecture, tokenizer, training data, a
 Block and set sizes will be varied to study the transition between highly sequential and highly parallel generation. The models will be evaluated on language model quality, generated text quality, training cost, memory usage and generation speed.
 
 ## Dataset
-TinyStories – for training small language models from scratch and comparing different generation paradigms under limited compute. https://huggingface.co/datasets/roneneldan/TinyStories 
-Czech LM dataset - BUT-LCC https://huggingface.co/datasets/BUT-FIT/BUT-LCC and transfer to https://huggingface.co/spaces/CZLC/BenCzechMark
+- TinyStories – for training small language models from scratch and comparing different generation paradigms under limited compute. https://huggingface.co/datasets/roneneldan/TinyStories 
+- Czech LM dataset - BUT-LCC https://huggingface.co/datasets/BUT-FIT/BUT-LCC and transfer to https://huggingface.co/spaces/CZLC/BenCzechMark
 
 ## Literature
-Arriola et al. (2025), Block Diffusion: Interpolating Between Autoregressive and Diffusion Language Models, ICLR 2025 https://arxiv.org/abs/2503.09573 
-Arriola and Kuleshov (2026), Set Diffusion: Interpolating Token Orderings Between Autoregression and Diffusion for Fast and Flexible Decoding, ICML 2026 https://arxiv.org/abs/2607.01775 
-Eldan and Li (2023), TinyStories: How Small Can Language Models Be and Still Speak Coherent English? https://arxiv.org/abs/2305.07759
+- Arriola et al. (2025), Block Diffusion: Interpolating Between Autoregressive and Diffusion Language Models, ICLR 2025 https://arxiv.org/abs/2503.09573 
+- Arriola and Kuleshov (2026), Set Diffusion: Interpolating Token Orderings Between Autoregression and Diffusion for Fast and Flexible Decoding, ICML 2026 https://arxiv.org/abs/2607.01775 
+- Eldan and Li (2023), TinyStories: How Small Can Language Models Be and Still Speak Coherent English? https://arxiv.org/abs/2305.07759
 
