@@ -1,0 +1,134 @@
+"""Autoregressive Transformer language model."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class ARTransformer(nn.Module):
+    """Autoregressive Transformer"""
+
+    def __init__(
+        self,
+        vocab_size: int,
+        d_model: int = 256,
+        nhead: int = 4,
+        num_layers: int = 4,
+        dim_feedforward: int = 1024,
+        max_seq_len: int = 512,
+        dropout: float = 0.1,
+        pad_token_id: int = 0,
+        loss_fn: nn.Module | None = None,
+    ):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.d_model = d_model
+        self.max_seq_len = max_seq_len
+        self.pad_token_id = pad_token_id
+        self.loss_fn = loss_fn or nn.CrossEntropyLoss(ignore_index=pad_token_id)
+
+        self.tok_emb = nn.Embedding(vocab_size, d_model, padding_idx=pad_token_id)
+        self.pos_emb = nn.Embedding(max_seq_len, d_model)
+        self.drop = nn.Dropout(dropout)
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            batch_first=True,
+            activation="gelu",
+            norm_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+        self.ln_f = nn.LayerNorm(d_model)
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        self.lm_head.weight = self.tok_emb.weight
+
+        self.register_buffer(
+            "causal_mask",
+            torch.triu(torch.ones(max_seq_len, max_seq_len, dtype=torch.bool), diagonal=1),
+            persistent=False,
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        labels: torch.Tensor | None = None,
+    ):
+        """
+        Args:
+            input_ids: (batch_size, seq_len) token ids
+            attention_mask: (batch_size, seq_len) 1 for real tokens, 0 for padding
+            labels: optional (batch_size, seq_len); if given, also returns loss
+        Returns:
+            logits, or (logits, loss) when labels is provided
+        """
+        batch_size, seq_len = input_ids.shape
+        if seq_len > self.max_seq_len:
+            raise ValueError(f"sequence length {seq_len} > max_seq_len {self.max_seq_len}")
+
+        positions = torch.arange(seq_len, device=input_ids.device).unsqueeze(0)
+        x = self.drop(self.tok_emb(input_ids) + self.pos_emb(positions))
+
+        src_mask = self.causal_mask[:seq_len, :seq_len]
+        src_key_padding_mask = None
+        if attention_mask is not None:
+            src_key_padding_mask = ~attention_mask.bool()
+
+        x = self.encoder(x, mask=src_mask, src_key_padding_mask=src_key_padding_mask)
+        logits = self.lm_head(self.ln_f(x))
+
+        if labels is None:
+            return logits
+        return logits, self.compute_loss(logits, labels)
+
+    def compute_loss(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        """Next-token loss: predict labels[:, 1:] from logits[:, :-1]."""
+        shift_logits = logits[:, :-1, :].contiguous()
+        shift_labels = labels[:, 1:].contiguous()
+
+        return self.loss_fn(
+            shift_logits.view(-1, self.vocab_size),
+            shift_labels.view(-1),
+        )
+
+    @torch.no_grad()
+    def generate(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int = 50,
+        temperature: float = None,
+        top_k: int | None = None,
+        eos_token_id: int | None = None,
+    ) -> torch.Tensor:
+        if temperature < 0:
+            raise ValueError("temperature must be non-negative")
+
+        self.eval()
+
+        for _ in range(max_new_tokens):
+            idx_cond = input_ids[:, -self.max_seq_len:]
+            logits = self(idx_cond)[:, -1, :]
+
+            if temperature == 0:
+                next_id = logits.argmax(dim=-1, keepdim=True)
+            else:
+                logits = logits / temperature
+
+                if top_k is not None:
+                    values, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                    logits[logits < values[:, [-1]]] = float("-inf")
+
+                probs = F.softmax(logits, dim=-1)
+                next_id = torch.multinomial(probs, num_samples=1)
+
+            input_ids = torch.cat((input_ids, next_id), dim=1)
+
+            if eos_token_id is not None and (next_id == eos_token_id).all():
+                break
+
+        return input_ids
