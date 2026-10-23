@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -19,6 +21,8 @@ class ARTransformer(nn.Module):
         dim_feedforward: int = 1024,
         max_seq_len: int = 512,
         dropout: float = 0.1,
+        activation: str | Callable[[torch.Tensor], torch.Tensor] = "gelu",
+        norm_first: bool = False,
         pad_token_id: int = 0,
         loss_fn: nn.Module | None = None,
     ):
@@ -39,8 +43,8 @@ class ARTransformer(nn.Module):
             dim_feedforward=dim_feedforward,
             dropout=dropout,
             batch_first=True,
-            activation="gelu",
-            norm_first=True,
+            activation=activation,
+            norm_first=norm_first,
         )
         self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
         self.ln_f = nn.LayerNorm(d_model)
@@ -55,45 +59,47 @@ class ARTransformer(nn.Module):
 
     def forward(
         self,
-        input_ids: torch.Tensor,
-        attention_mask: torch.Tensor | None = None,
-        labels: torch.Tensor | None = None,
+        src: torch.Tensor,
+        src_mask: torch.Tensor | None = None,
+        src_key_padding_mask: torch.Tensor | None = None,
+        src_is_causal: bool | None = None,
     ):
         """
         Args:
-            input_ids: (batch_size, seq_len) token ids
-            attention_mask: (batch_size, seq_len) 1 for real tokens, 0 for padding
-            labels: optional (batch_size, seq_len); if given, also returns loss
+            src: (batch_size, seq_len) token ids
+            src_mask: optional attention mask passed to TransformerEncoder
+            src_key_padding_mask: (batch_size, seq_len) True = ignore position
+            src_is_causal: causal hint for TransformerEncoder (default True when src_mask is None)
         Returns:
-            logits, or (logits, loss) when labels is provided
+            logits: (batch_size, seq_len, vocab_size)
         """
-        batch_size, seq_len = input_ids.shape
+        seq_len = src.shape[1]
         if seq_len > self.max_seq_len:
             raise ValueError(f"sequence length {seq_len} > max_seq_len {self.max_seq_len}")
 
-        positions = torch.arange(seq_len, device=input_ids.device).unsqueeze(0)
-        x = self.drop(self.tok_emb(input_ids) + self.pos_emb(positions))
+        positions = torch.arange(seq_len, device=src.device).unsqueeze(0)
+        x = self.drop(self.tok_emb(src) + self.pos_emb(positions))
 
-        src_mask = self.causal_mask[:seq_len, :seq_len]
-        src_key_padding_mask = None
-        if attention_mask is not None:
-            src_key_padding_mask = ~attention_mask.bool()
+        if src_mask is None and src_is_causal is None:
+            src_mask = self.causal_mask[:seq_len, :seq_len]
+            src_is_causal = True
 
-        x = self.encoder(x, mask=src_mask, src_key_padding_mask=src_key_padding_mask)
-        logits = self.lm_head(self.ln_f(x))
+        x = self.encoder(
+            x,
+            mask=src_mask,
+            src_key_padding_mask=src_key_padding_mask,
+            is_causal=src_is_causal,
+        )
+        return self.lm_head(self.ln_f(x))
 
-        if labels is None:
-            return logits
-        return logits, self.compute_loss(logits, labels)
-
-    def compute_loss(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-        """Next-token loss: predict labels[:, 1:] from logits[:, :-1]."""
+    def compute_loss(self, logits: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+        """Next-token loss: predict src[:, 1:] from logits[:, :-1]."""
         shift_logits = logits[:, :-1, :].contiguous()
-        shift_labels = labels[:, 1:].contiguous()
+        shift_src = src[:, 1:].contiguous()
 
         return self.loss_fn(
             shift_logits.view(-1, self.vocab_size),
-            shift_labels.view(-1),
+            shift_src.view(-1),
         )
 
     @torch.no_grad()

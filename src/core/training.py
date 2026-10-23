@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Mapping
-from typing import Callable
+from collections.abc import Callable, Mapping
+from typing import Any
 
 import torch
 from torch.optim.lr_scheduler import LRScheduler
 from torch.utils.data import DataLoader
 from tqdm import tqdm
+from transformers import PreTrainedTokenizerBase
 
 
 def to_device(batch: Mapping[str, torch.Tensor], device: torch.device) -> dict[str, torch.Tensor]:
@@ -21,12 +22,19 @@ def to_device(batch: Mapping[str, torch.Tensor], device: torch.device) -> dict[s
     return {key: value.to(device) for key, value in batch.items()}
 
 
-def _extract_loss(outputs: torch.Tensor | tuple) -> torch.Tensor:
-    """Return a scalar loss from ``loss`` or ``(..., loss)``."""
-    loss = outputs[-1] if isinstance(outputs, tuple) else outputs
-    if not torch.is_tensor(loss) or loss.ndim != 0:
-        raise TypeError("model must return a scalar loss or (..., loss)")
-    return loss
+def pad_collate(
+    tokenizer: PreTrainedTokenizerBase,
+) -> Callable[[list[Mapping[str, Any]]], dict[str, torch.Tensor]]:
+    """Build a DataLoader collate_fn that pads input_ids via tokenizer.pad."""
+
+    def collate(batch: list[Mapping[str, Any]]) -> dict[str, torch.Tensor]:
+        return tokenizer.pad(
+            {"input_ids": [example["input_ids"] for example in batch]},
+            return_tensors="pt",
+        )
+
+    return collate
+
 
 class ModelSaver:
     """
@@ -48,8 +56,7 @@ class Trainer:
     """
     Shared trainer for autoregressive and diffusion LMs.
 
-    Models own the training objective: ``forward`` (with labels) must return a
-    scalar loss or ``(..., loss)``.
+    Models own the training objective via compute_loss(logits, src).
     """
 
     def __init__(
@@ -78,7 +85,7 @@ class Trainer:
         model_save: Callable[[torch.nn.Module], None] | None = None,
     ) -> float:
         """
-        Train ``model`` and validate after each epoch.
+        Train model and validate after each epoch.
 
         :param model: AR or diffusion model (must compute its own loss)
         :param train_data: training dataloader
@@ -110,17 +117,21 @@ class Trainer:
 
         return self.best_val_loss
 
-    def prepare_batch(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Move a batch to device and default ``labels`` to ``input_ids`` when missing."""
+    def compute_loss(self, model: torch.nn.Module, batch: Mapping[str, torch.Tensor]) -> torch.Tensor:
+        """Move batch to device, run the model, and compute next-token loss."""
         batch = to_device(batch, self.device)
-        if "labels" not in batch and "input_ids" in batch:
-            batch = {**batch, "labels": batch["input_ids"]}
-        return batch
+        input_ids = batch["input_ids"]
+        src_key_padding_mask = batch.get("src_key_padding_mask")
+        if src_key_padding_mask is None and "attention_mask" in batch:
+            src_key_padding_mask = ~batch["attention_mask"].bool()
 
-    def compute_loss(self, model: torch.nn.Module, batch: dict[str, torch.Tensor]) -> torch.Tensor:
-        """Run the model and extract its training loss."""
-        outputs = model(**batch)
-        return _extract_loss(outputs)
+        logits = model(
+            src=input_ids,
+            src_mask=batch.get("src_mask"),
+            src_key_padding_mask=src_key_padding_mask,
+            src_is_causal=batch.get("src_is_causal"),
+        )
+        return model.compute_loss(logits, input_ids)
 
     def train_epoch(self, model: torch.nn.Module, data: DataLoader) -> float:
         """Run a single training epoch; return mean batch loss."""
@@ -128,7 +139,6 @@ class Trainer:
         epoch_loss = 0.0
 
         for batch in (p_bar := tqdm(data, f"Train epoch {self.epoch} | last loss NaN")):
-            batch = self.prepare_batch(batch)
             self.optimizer.zero_grad(set_to_none=True)
 
             loss = self.compute_loss(model, batch)
@@ -144,12 +154,11 @@ class Trainer:
 
     @torch.no_grad()
     def validate(self, model: torch.nn.Module, data: DataLoader) -> float:
-        """Validate on ``data``; return mean loss."""
+        """Validate on data; return mean loss."""
         model.eval()
         total_loss = 0.0
 
         for batch in (p_bar := tqdm(data, "Validation | last loss NaN")):
-            batch = self.prepare_batch(batch)
             loss = self.compute_loss(model, batch)
             total_loss += loss.item()
             p_bar.set_description(f"Validation | last loss {loss.item():.4f}")
