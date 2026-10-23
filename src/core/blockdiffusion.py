@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable
 from typing import Any
 import torch
@@ -94,6 +95,9 @@ class BlockAttention(nn.Module):
         d_model: int,
         nhead: int,
         dropout: float = 0.0,
+        bias: bool = True,
+        device=None,
+        dtype=None,
     ):
         super().__init__()
 
@@ -103,11 +107,11 @@ class BlockAttention(nn.Module):
         self.head_dim = d_model // nhead
         self.dropout = dropout
 
-        self.q_proj = nn.Linear(d_model, d_model)
-        self.k_proj = nn.Linear(d_model, d_model)
-        self.v_proj = nn.Linear(d_model, d_model)
+        self.q_proj = nn.Linear(d_model, d_model, bias=bias, device=device, dtype=dtype)
+        self.k_proj = nn.Linear(d_model, d_model, bias=bias, device=device, dtype=dtype)
+        self.v_proj = nn.Linear(d_model, d_model, bias=bias, device=device, dtype=dtype)
 
-        self.out_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model, bias=bias, device=device, dtype=dtype)
 
     def forward(
         self,
@@ -150,6 +154,90 @@ class BlockAttention(nn.Module):
         return self.out_proj(y)
 
 
+class BlockEncoderLayer(nn.Module):
+    """Encoder layer with block attention, matching TransformerEncoderLayer layout."""
+
+    def __init__(
+        self,
+        d_model: int,
+        nhead: int,
+        dim_feedforward: int = 2048,
+        dropout: float = 0.1,
+        activation: str | nn.Module = "relu",
+        layer_norm_eps: float = 1e-5,
+        norm_first: bool = False,
+        bias: bool = True,
+        device=None,
+        dtype=None,
+    ):
+        super().__init__()
+        if isinstance(activation, str):
+            activation = {"gelu": nn.GELU, "relu": nn.ReLU}[activation]()
+
+        self.self_attn = BlockAttention(
+            d_model, nhead, dropout, bias=bias, device=device, dtype=dtype
+        )
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, dim_feedforward, bias=bias, device=device, dtype=dtype),
+            activation,
+            nn.Dropout(dropout),
+            nn.Linear(dim_feedforward, d_model, bias=bias, device=device, dtype=dtype),
+        )
+        self.norm1 = nn.LayerNorm(
+            d_model, eps=layer_norm_eps, bias=bias, device=device, dtype=dtype
+        )
+        self.norm2 = nn.LayerNorm(
+            d_model, eps=layer_norm_eps, bias=bias, device=device, dtype=dtype
+        )
+        self.dropout1 = nn.Dropout(dropout)
+        self.dropout2 = nn.Dropout(dropout)
+        self.norm_first = norm_first
+
+    def forward(
+        self,
+        src: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        x = src
+        if self.norm_first:
+            x = x + self._sa_block(self.norm1(x), attn_mask)
+            x = x + self._ff_block(self.norm2(x))
+        else:
+            x = self.norm1(x + self._sa_block(x, attn_mask))
+            x = self.norm2(x + self._ff_block(x))
+        return x
+
+    def _sa_block(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        return self.dropout1(self.self_attn(x, x, x, attn_mask=attn_mask))
+
+    def _ff_block(self, x: torch.Tensor) -> torch.Tensor:
+        return self.dropout2(self.ffn(x))
+
+
+class BlockEncoder(nn.Module):
+    """Stack of BlockEncoderLayer modules."""
+
+    def __init__(self, encoder_layer: BlockEncoderLayer, num_layers: int):
+        super().__init__()
+        self.layers = nn.ModuleList(
+            [copy.deepcopy(encoder_layer) for _ in range(num_layers)]
+        )
+
+    def forward(
+        self,
+        src: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        output = src
+        for layer in self.layers:
+            output = layer(output, attn_mask=attn_mask)
+        return output
+
+
 class BlockDiffusionTransformer(nn.Module):
     """Block Diffusion Transformer"""
 
@@ -163,50 +251,52 @@ class BlockDiffusionTransformer(nn.Module):
         dim_feedforward: int = 1024,
         max_seq_len: int = 512,
         dropout: float = 0.1,
+        activation: str | nn.Module = "gelu",
+        layer_norm_eps: float = 1e-5,
+        batch_first: bool = True,
+        norm_first: bool = True,
+        bias: bool = True,
+        device=None,
+        dtype=None,
         pad_token_id: int = 0,
         loss_fn: nn.Module | None = None,
     ):
         super().__init__()
 
         assert max_seq_len % block_size == 0, "max_seq_len must be divisible by block_size"
+        if not batch_first:
+            raise ValueError("BlockDiffusionTransformer requires batch_first=True")
 
         self.block_size = block_size
         self.vocab_size = vocab_size
         self.d_model = d_model
         self.max_seq_len = max_seq_len
+        self.norm_first = norm_first
         self.pad_token_id = pad_token_id
         self.loss_fn = loss_fn or nn.CrossEntropyLoss(ignore_index=pad_token_id)
 
-        self.tok_emb = nn.Embedding(vocab_size, d_model, padding_idx=pad_token_id)
-        self.pos_emb = nn.Embedding(max_seq_len, d_model)
+        self.tok_emb = nn.Embedding(
+            vocab_size, d_model, padding_idx=pad_token_id, device=device, dtype=dtype
+        )
+        self.pos_emb = nn.Embedding(max_seq_len, d_model, device=device, dtype=dtype)
         self.drop = nn.Dropout(dropout)
 
-        self.self_attention = BlockAttention(d_model, nhead, dropout)
-
-        # To replace
-        # encoder_layer = nn.TransformerEncoderLayer(
-        #     d_model=d_model,
-        #     nhead=nhead,
-        #     dim_feedforward=dim_feedforward,
-        #     dropout=dropout,
-        #     batch_first=True,
-        #     activation="gelu",
-        #     norm_first=True,
-        # )
-        # self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        
-        self.ffn = nn.Sequential(
-            nn.Linear(d_model, dim_feedforward),
-            F.gelu,
-            nn.Dropout(dropout),
-            nn.Linear(dim_feedforward, d_model),
+        encoder_layer = BlockEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            activation=activation,
+            layer_norm_eps=layer_norm_eps,
+            norm_first=norm_first,
+            bias=bias,
+            device=device,
+            dtype=dtype,
         )
-        self.ln_f = nn.LayerNorm(d_model)
-        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
-        self.lm_head.weight = self.tok_emb.weight
+        self.encoder = BlockEncoder(encoder_layer, num_layers=num_layers)
 
-        # self.register_buffer(
-        #     "causal_mask",
-        #     torch.triu(torch.ones(max_seq_len, max_seq_len, dtype=torch.bool), diagonal=1),
-        #     persistent=False,
-        # )
+        self.ln_f = nn.LayerNorm(
+            d_model, eps=layer_norm_eps, bias=bias, device=device, dtype=dtype
+        )
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False, device=device, dtype=dtype)
+        self.lm_head.weight = self.tok_emb.weight
