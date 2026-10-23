@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 import torch
 import torch.nn as nn
@@ -92,11 +92,21 @@ class ARTransformer(nn.Module):
         )
         return self.lm_head(self.ln_f(x))
 
-    def compute_loss(self, logits: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
-        """Next-token loss: predict src[:, 1:] from logits[:, :-1]."""
-        shift_logits = logits[:, :-1, :].contiguous()
-        shift_src = src[:, 1:].contiguous()
+    def compute_loss(self, batch: Mapping[str, torch.Tensor]) -> torch.Tensor:
+        """AR training objective: next-token CE on batch["input_ids"]."""
+        input_ids = batch["input_ids"]
+        src_key_padding_mask = batch.get("src_key_padding_mask")
+        if src_key_padding_mask is None and "attention_mask" in batch:
+            src_key_padding_mask = ~batch["attention_mask"].bool()
 
+        logits = self(
+            src=input_ids,
+            src_mask=batch.get("src_mask"),
+            src_key_padding_mask=src_key_padding_mask,
+            src_is_causal=batch.get("src_is_causal"),
+        )
+        shift_logits = logits[:, :-1, :].contiguous()
+        shift_src = input_ids[:, 1:].contiguous()
         return self.loss_fn(
             shift_logits.view(-1, self.vocab_size),
             shift_src.view(-1),
