@@ -56,7 +56,8 @@ class Trainer:
     """
     Shared trainer for autoregressive and diffusion LMs.
 
-    Models own the training objective via compute_loss(logits, src).
+    Models own the training objective: model.compute_loss(batch) must
+    return a scalar loss.
     """
 
     def __init__(
@@ -118,20 +119,9 @@ class Trainer:
         return self.best_val_loss
 
     def compute_loss(self, model: torch.nn.Module, batch: Mapping[str, torch.Tensor]) -> torch.Tensor:
-        """Move batch to device, run the model, and compute next-token loss."""
+        """Move batch to device and delegate the training objective to the model."""
         batch = to_device(batch, self.device)
-        input_ids = batch["input_ids"]
-        src_key_padding_mask = batch.get("src_key_padding_mask")
-        if src_key_padding_mask is None and "attention_mask" in batch:
-            src_key_padding_mask = ~batch["attention_mask"].bool()
-
-        logits = model(
-            src=input_ids,
-            src_mask=batch.get("src_mask"),
-            src_key_padding_mask=src_key_padding_mask,
-            src_is_causal=batch.get("src_is_causal"),
-        )
-        return model.compute_loss(logits, input_ids)
+        return model.compute_loss(batch)
 
     def train_epoch(self, model: torch.nn.Module, data: DataLoader) -> float:
         """Run a single training epoch; return mean batch loss."""
