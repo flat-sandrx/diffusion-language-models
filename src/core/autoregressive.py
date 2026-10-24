@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from .transformer import TransformerEncoder, TransformerEncoderLayer
 
 
 class ARTransformer(nn.Module):
@@ -37,74 +40,78 @@ class ARTransformer(nn.Module):
         self.pos_emb = nn.Embedding(max_seq_len, d_model)
         self.drop = nn.Dropout(dropout)
 
-        encoder_layer = nn.TransformerEncoderLayer(
+        encoder_layer = TransformerEncoderLayer(
             d_model=d_model,
             nhead=nhead,
             dim_feedforward=dim_feedforward,
             dropout=dropout,
-            batch_first=True,
             activation=activation,
             norm_first=norm_first,
         )
-        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+        self.encoder = TransformerEncoder(encoder_layer, num_layers=num_layers)
         self.ln_f = nn.LayerNorm(d_model)
         self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
         self.lm_head.weight = self.tok_emb.weight
 
+        # True = attend (SDPA convention)
         self.register_buffer(
             "causal_mask",
-            torch.triu(torch.ones(max_seq_len, max_seq_len, dtype=torch.bool), diagonal=1),
+            torch.tril(torch.ones(max_seq_len, max_seq_len, dtype=torch.bool)),
             persistent=False,
         )
+
+    def _embed(self, token_ids: torch.Tensor, start: int = 0) -> torch.Tensor:
+        """Token + absolute position embeddings with dropout."""
+        seq_len = token_ids.shape[1]
+        positions = torch.arange(start, start + seq_len, device=token_ids.device)
+        return self.drop(self.tok_emb(token_ids) + self.pos_emb(positions))
 
     def forward(
         self,
         src: torch.Tensor,
-        src_mask: torch.Tensor | None = None,
-        src_key_padding_mask: torch.Tensor | None = None,
-        src_is_causal: bool | None = None,
-    ):
+        attn_mask: torch.Tensor | None = None,
+        use_cache: bool = False,
+    ) -> torch.Tensor:
         """
         Args:
             src: (batch_size, seq_len) token ids
-            src_mask: optional attention mask passed to TransformerEncoder
-            src_key_padding_mask: (batch_size, seq_len) True = ignore position
-            src_is_causal: causal hint for TransformerEncoder (default True when src_mask is None)
+            attn_mask: optional attention mask (True = attend); defaults to causal
+                when the KV cache is empty
+            use_cache: if True, write into the encoder's KV cache
         Returns:
             logits: (batch_size, seq_len, vocab_size)
         """
         seq_len = src.shape[1]
-        if seq_len > self.max_seq_len:
-            raise ValueError(f"sequence length {seq_len} > max_seq_len {self.max_seq_len}")
+        past_len = self.encoder.cache_len
+        total_len = past_len + seq_len
+        if total_len > self.max_seq_len:
+            raise ValueError(f"sequence length {total_len} > max_seq_len {self.max_seq_len}")
 
-        positions = torch.arange(seq_len, device=src.device).unsqueeze(0)
-        x = self.drop(self.tok_emb(src) + self.pos_emb(positions))
-
-        if src_mask is None and src_is_causal is None:
-            src_mask = self.causal_mask[:seq_len, :seq_len]
-            src_is_causal = True
+        if attn_mask is None and past_len == 0:
+            attn_mask = self.causal_mask[:seq_len, :seq_len]
 
         x = self.encoder(
-            x,
-            mask=src_mask,
-            src_key_padding_mask=src_key_padding_mask,
-            is_causal=src_is_causal,
+            self._embed(src, start=past_len),
+            attn_mask=attn_mask,
+            use_cache=use_cache,
         )
         return self.lm_head(self.ln_f(x))
 
-    def compute_loss(self, batch: Mapping[str, torch.Tensor]) -> torch.Tensor:
+    def compute_loss(
+        self,
+        batch: Mapping[str, torch.Tensor],
+        model_kwargs: dict[str, Any] | None = None,
+    ) -> torch.Tensor:
         """AR training objective: next-token CE on batch["input_ids"]."""
+        self.encoder.reset_cache()
         input_ids = batch["input_ids"]
-        src_key_padding_mask = batch.get("src_key_padding_mask")
-        if src_key_padding_mask is None and "attention_mask" in batch:
-            src_key_padding_mask = ~batch["attention_mask"].bool()
+        seq_len = input_ids.shape[1]
+        attn_mask = self.causal_mask[:seq_len, :seq_len]
+        if "attention_mask" in batch:
+            # (L, S) causal AND (B, 1, 1, S) non-pad keys → (B, 1, L, S)
+            attn_mask = attn_mask & batch["attention_mask"].bool()[:, None, None, :]
 
-        logits = self(
-            src=input_ids,
-            src_mask=batch.get("src_mask"),
-            src_key_padding_mask=src_key_padding_mask,
-            src_is_causal=batch.get("src_is_causal"),
-        )
+        logits = self(src=input_ids, attn_mask=attn_mask, **(model_kwargs or {}))
         shift_logits = logits[:, :-1, :].contiguous()
         shift_src = input_ids[:, 1:].contiguous()
         return self.loss_fn(
@@ -117,7 +124,7 @@ class ARTransformer(nn.Module):
         self,
         input_ids: torch.Tensor,
         max_new_tokens: int = 50,
-        temperature: float = None,
+        temperature: float = 1.0,
         top_k: int | None = None,
         eos_token_id: int | None = None,
     ) -> torch.Tensor:
@@ -125,26 +132,32 @@ class ARTransformer(nn.Module):
             raise ValueError("temperature must be non-negative")
 
         self.eval()
+        self.encoder.reset_cache()
+
+        logits = self(input_ids, use_cache=True)[:, -1, :]
 
         for _ in range(max_new_tokens):
-            idx_cond = input_ids[:, -self.max_seq_len:]
-            logits = self(idx_cond)[:, -1, :]
+            if input_ids.shape[1] >= self.max_seq_len:
+                break
 
             if temperature == 0:
                 next_id = logits.argmax(dim=-1, keepdim=True)
             else:
-                logits = logits / temperature
-
+                step_logits = logits / temperature
                 if top_k is not None:
-                    values, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                    logits[logits < values[:, [-1]]] = float("-inf")
-
-                probs = F.softmax(logits, dim=-1)
+                    values, _ = torch.topk(step_logits, min(top_k, step_logits.size(-1)))
+                    step_logits = step_logits.clone()
+                    step_logits[step_logits < values[:, [-1]]] = float("-inf")
+                probs = F.softmax(step_logits, dim=-1)
                 next_id = torch.multinomial(probs, num_samples=1)
 
             input_ids = torch.cat((input_ids, next_id), dim=1)
-
             if eos_token_id is not None and (next_id == eos_token_id).all():
                 break
+            if input_ids.shape[1] >= self.max_seq_len:
+                break
+
+            logits = self(next_id, use_cache=True)[:, -1, :]
 
         return input_ids
+

@@ -56,8 +56,8 @@ class Trainer:
     """
     Shared trainer for autoregressive and diffusion LMs.
 
-    Models own the training objective: model.compute_loss(batch) must
-    return a scalar loss.
+    Models own the training objective: model.compute_loss(batch, model_kwargs)
+    must return a scalar loss.
     """
 
     def __init__(
@@ -84,6 +84,7 @@ class Trainer:
         val_data: DataLoader,
         epochs: int,
         model_save: Callable[[torch.nn.Module], None] | None = None,
+        **model_kwargs: Any,
     ) -> float:
         """
         Train model and validate after each epoch.
@@ -93,6 +94,7 @@ class Trainer:
         :param val_data: validation dataloader
         :param epochs: number of epochs
         :param model_save: called when validation loss improves
+        :param model_kwargs: forwarded to model.compute_loss / model forward
         :return: best validation loss
         """
         self.best_val_loss = float("inf")
@@ -100,10 +102,10 @@ class Trainer:
         model.to(self.device)
         for epoch in range(epochs):
             self.epoch = epoch + 1
-            train_loss = self.train_epoch(model, train_data)
+            train_loss = self.train_epoch(model, train_data, model_kwargs)
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            val_loss = self.validate(model, val_data)
+            val_loss = self.validate(model, val_data, model_kwargs)
 
             if val_loss < self.best_val_loss:
                 self.best_val_loss = val_loss
@@ -118,20 +120,31 @@ class Trainer:
 
         return self.best_val_loss
 
-    def compute_loss(self, model: torch.nn.Module, batch: Mapping[str, torch.Tensor]) -> torch.Tensor:
+    def compute_loss(
+        self,
+        model: torch.nn.Module,
+        batch: Mapping[str, torch.Tensor],
+        model_kwargs: dict[str, Any] | None = None,
+    ) -> torch.Tensor:
         """Move batch to device and delegate the training objective to the model."""
         batch = to_device(batch, self.device)
-        return model.compute_loss(batch)
+        return model.compute_loss(batch, model_kwargs or {})
 
-    def train_epoch(self, model: torch.nn.Module, data: DataLoader) -> float:
+    def train_epoch(
+        self,
+        model: torch.nn.Module,
+        data: DataLoader,
+        model_kwargs: dict[str, Any] | None = None,
+    ) -> float:
         """Run a single training epoch; return mean batch loss."""
         model.train()
+        model_kwargs = model_kwargs or {}
         epoch_loss = 0.0
 
         for batch in (p_bar := tqdm(data, f"Train epoch {self.epoch} | last loss NaN")):
             self.optimizer.zero_grad(set_to_none=True)
 
-            loss = self.compute_loss(model, batch)
+            loss = self.compute_loss(model, batch, model_kwargs)
             loss.backward()
             self.optimizer.step()
             if self.scheduler is not None:
@@ -143,13 +156,19 @@ class Trainer:
         return epoch_loss / max(len(data), 1)
 
     @torch.no_grad()
-    def validate(self, model: torch.nn.Module, data: DataLoader) -> float:
+    def validate(
+        self,
+        model: torch.nn.Module,
+        data: DataLoader,
+        model_kwargs: dict[str, Any] | None = None,
+    ) -> float:
         """Validate on data; return mean loss."""
         model.eval()
+        model_kwargs = model_kwargs or {}
         total_loss = 0.0
 
         for batch in (p_bar := tqdm(data, "Validation | last loss NaN")):
-            loss = self.compute_loss(model, batch)
+            loss = self.compute_loss(model, batch, model_kwargs)
             total_loss += loss.item()
             p_bar.set_description(f"Validation | last loss {loss.item():.4f}")
 
