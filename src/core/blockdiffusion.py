@@ -282,3 +282,162 @@ class BlockDiffusionTransformer(nn.Module):
         self.ln_f = nn.LayerNorm(d_model)
         self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
         self.lm_head.weight = self.tok_emb.weight
+
+    def _check_seq_len(self, seq_len: int) -> None:
+        if seq_len > self.max_seq_len:
+            raise ValueError(f"sequence length {seq_len} > max_seq_len {self.max_seq_len}")
+        if seq_len % self.block_size != 0:
+            raise ValueError(
+                f"seq_len {seq_len} must be divisible by block_size {self.block_size}"
+            )
+
+    def _pad_keys(
+        self,
+        attn_mask: torch.Tensor,
+        padding_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """AND a structural attn_mask with a (batch, key_len) padding mask.
+
+        Args:
+            attn_mask: structural attention pattern (True = attend).
+            padding_mask: (batch, key_len) mask (1/True = valid token).
+        """
+        return attn_mask & padding_mask.bool()[:, None, None, :]
+
+    def _embed(self, token_ids: torch.Tensor, start: int = 0) -> torch.Tensor:
+        """Token + absolute position embeddings with dropout."""
+        seq_len = token_ids.shape[1]
+        positions = torch.arange(start, start + seq_len, device=token_ids.device)
+        return self.drop(self.tok_emb(token_ids) + self.pos_emb(positions))
+
+    def _noise_blocks(
+        self, input_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Sample per-block times and apply the Q_bar_t forward process.
+
+        Returns:
+            noisy_ids: (batch, seq) tokens after absorbing noise.
+            masked: (batch, seq) True where the forward process produced [MASK].
+            nelbo_weight: (batch, seq) per-token alpha' / (1 - alpha) for the
+                block's sampled noise level (broadcast across the block).
+        """
+        batch, seq_len = input_ids.shape
+        num_blocks = seq_len // self.block_size
+        noisy_ids = input_ids.clone()
+        nelbo_weight = torch.empty(batch, seq_len, device=input_ids.device)
+
+        for b in range(num_blocks):
+            start = b * self.block_size
+            end = start + self.block_size
+            t = float(torch.rand((), device=input_ids.device).item())
+            alpha = float(
+                clipped_noise_schedule(
+                    t,
+                    beta=self.noise_beta,
+                    omega=self.noise_omega,
+                    kind=self.noise_schedule_kind,
+                )
+            )
+            weight = float(
+                clipped_nelbo_weight(
+                    t,
+                    beta=self.noise_beta,
+                    omega=self.noise_omega,
+                    kind=self.noise_schedule_kind,
+                )
+            )
+            noisy_ids[:, start:end] = forward_process(
+                input_ids[:, start:end],
+                self.mask_token_id,
+                alpha,
+                self.vocab_size,
+            )
+            nelbo_weight[:, start:end] = weight
+
+        masked = noisy_ids == self.mask_token_id
+        return noisy_ids, masked, nelbo_weight
+
+    def _denoise(
+        self,
+        noisy_ids: torch.Tensor,
+        padding_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Naive BD3-LM denoise: each noisy block attends to clean K^{1:b-1} + itself.
+
+        Assumes the encoder KV cache already holds clean K^{1:B}, V^{1:B}.
+        Keys seen by block b are [clean 0:L | noisy start:end]; the mask keeps
+        only clean positions in earlier blocks and all keys of the current
+        noisy block (M_OBC + within-block).
+        """
+        _, seq_len = noisy_ids.shape
+        self._check_seq_len(seq_len)
+        num_blocks = seq_len // self.block_size
+        device = noisy_ids.device
+
+        logit_blocks: list[torch.Tensor] = []
+        for b in range(num_blocks):
+            start = b * self.block_size
+            end = start + self.block_size
+            block_len = end - start
+            # keys = [clean 0:L | noisy 0:block_len] → (1, 1, 1, L+L')
+            key_ok = torch.zeros(seq_len + block_len, dtype=torch.bool, device=device)
+            key_ok[:start] = True
+            key_ok[seq_len:] = True
+            attn_mask = key_ok[None, None, None, :]
+            if padding_mask is not None:
+                block_padding = torch.cat(
+                    [padding_mask[:, :seq_len], padding_mask[:, start:end]],
+                    dim=1,
+                )
+                attn_mask = self._pad_keys(attn_mask, block_padding)
+
+            h = self.encoder(
+                self._embed(noisy_ids[:, start:end], start=start),
+                attn_mask=attn_mask,
+                use_cache=False,
+            )
+            logit_blocks.append(self.lm_head(self.ln_f(h)))
+
+        return torch.cat(logit_blocks, dim=1)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        return_diffusion_state: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Naive BD3-LM forward pass: noise blocks, cache clean KV under M_BC, denoise each block.
+
+        Args:
+            input_ids: (batch, seq) clean token ids (seq % block_size == 0).
+            attention_mask: optional (batch, seq) mask (1 = valid token).
+            return_diffusion_state: if True, also return masked positions and NELBO weights.
+
+        Returns:
+            logits: (batch, seq, vocab) denoising predictions for x_t.
+            masked: (batch, seq) bool, only if return_diffusion_state is True.
+            nelbo_weight: (batch, seq) alpha' / (1 - alpha), only if
+                return_diffusion_state is True.
+        """
+        _, seq_len = input_ids.shape
+        self._check_seq_len(seq_len)
+
+        noisy_ids, masked, nelbo_weight = self._noise_blocks(input_ids)
+
+        # Precompute clean K^{1:B}, V^{1:B} with block-causal attention
+        clean_attn = block_causal_mask(seq_len, self.block_size, input_ids.device)
+        if attention_mask is not None:
+            clean_attn = self._pad_keys(clean_attn, attention_mask)
+
+        self.encoder.reset_cache()
+        self.encoder(
+            self._embed(input_ids),
+            attn_mask=clean_attn,
+            use_cache=True,
+        )
+        logits = self._denoise(noisy_ids, padding_mask=attention_mask)
+        self.encoder.reset_cache()
+
+        if return_diffusion_state:
+            return logits, masked, nelbo_weight
+        return logits
