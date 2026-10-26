@@ -24,13 +24,19 @@ def to_device(batch: Mapping[str, torch.Tensor], device: torch.device) -> dict[s
 
 def pad_collate(
     tokenizer: PreTrainedTokenizerBase,
+    pad_to_multiple_of: int | None = None,
 ) -> Callable[[list[Mapping[str, Any]]], dict[str, torch.Tensor]]:
-    """Build a DataLoader collate_fn that pads input_ids via tokenizer.pad."""
+    """Build a DataLoader collate_fn that pads input_ids via tokenizer.pad.
+
+    :param tokenizer: tokenizer used for padding (and optional attention_mask)
+    :param pad_to_multiple_of: if set, pad length up to the next multiple of this value
+    """
 
     def collate(batch: list[Mapping[str, Any]]) -> dict[str, torch.Tensor]:
         return tokenizer.pad(
             {"input_ids": [example["input_ids"] for example in batch]},
             return_tensors="pt",
+            pad_to_multiple_of=pad_to_multiple_of,
         )
 
     return collate
