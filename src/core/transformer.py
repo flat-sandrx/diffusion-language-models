@@ -9,8 +9,84 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def attention_mask_key_padding(
+    attn_mask: torch.Tensor,
+    padding_mask: torch.Tensor,
+) -> torch.Tensor:
+    """AND a structural attn_mask with a (batch, key_len) padding mask.
+
+    Args:
+        attn_mask: structural attention pattern (True = attend), e.g. (L, S).
+        padding_mask: (batch, key_len) mask (1/True = valid key).
+
+    Returns:
+        attn_mask & padding_mask[:, None, None, :], typically (B, 1, L, S).
+    """
+    return attn_mask & padding_mask.bool()[:, None, None, :]
+
+
+class KVCache:
+    """Preallocated per-layer K/V store with a write length cursor."""
+
+    def __init__(
+        self,
+        batch_size: int,
+        nhead: int,
+        max_len: int,
+        head_dim: int,
+        *,
+        device=None,
+        dtype=None,
+    ):
+        self.max_len = max_len
+        self.k = torch.zeros(
+            batch_size, nhead, max_len, head_dim, device=device, dtype=dtype
+        )
+        self.v = torch.zeros_like(self.k)
+        self.length = 0
+
+    def view(self, end: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return K/V prefixes along the sequence axis: [:, :, :end].
+
+        If end is None, uses the current write cursor (self.length).
+        """
+        end = self.length if end is None else end
+        return self.k[:, :, :end], self.v[:, :, :end]
+
+    def write(self, start: int, k: torch.Tensor, v: torch.Tensor) -> None:
+        """Overwrite K/V at [start:start+seq_len] and bump length to at least that end.
+
+        k/v are (batch, nhead, seq_len, head_dim); seq_len is the write width.
+        """
+        end = start + k.shape[2]
+        if end > self.max_len:
+            raise ValueError(
+                f"cache write end {end} exceeds max_len {self.max_len}"
+            )
+        self.k[:, :, start:end] = k
+        self.v[:, :, start:end] = v
+        self.length = max(self.length, end)
+
+    def append(self, k: torch.Tensor, v: torch.Tensor) -> None:
+        """Write newly projected K/V at the current length cursor."""
+        self.write(self.length, k, v)
+
+    def reset(self) -> None:
+        """Zero K/V and reset the write cursor; keep storage."""
+        if self.k is not None:
+            self.k.zero_()
+            self.v.zero_()
+        self.length = 0
+
+    def release(self) -> None:
+        """Free K/V buffers."""
+        self.k = None
+        self.v = None
+        self.length = 0
+
+
 class TransformerAttention(nn.Module):
-    """Multi-head attention with optional per-layer KV cache buffers."""
+    """Multi-head attention with an optional per-layer :class:`KVCache`."""
 
     def __init__(
         self,
@@ -44,13 +120,37 @@ class TransformerAttention(nn.Module):
 
         self.out_proj = nn.Linear(d_model, d_model, bias=bias, device=device, dtype=dtype)
 
-        self.register_buffer("cache_k", None, persistent=False)
-        self.register_buffer("cache_v", None, persistent=False)
+        self.cache: KVCache | None = None
+
+    def init_cache(
+        self,
+        batch_size: int,
+        max_len: int,
+        *,
+        device=None,
+        dtype=None,
+    ) -> KVCache:
+        """Allocate (or replace) the preallocated KV cache."""
+        self.cache = KVCache(
+            batch_size,
+            self.nhead,
+            max_len,
+            self.head_dim,
+            device=device,
+            dtype=dtype,
+        )
+        return self.cache
 
     def reset_cache(self) -> None:
-        """Clear the KV cache."""
-        self.cache_k = None
-        self.cache_v = None
+        """Zero the KV cache and reset the write cursor; keep storage."""
+        if self.cache is not None:
+            self.cache.reset()
+
+    def release_cache(self) -> None:
+        """Drop the KV cache and free its storage."""
+        if self.cache is not None:
+            self.cache.release()
+            self.cache = None
 
     def forward(
         self,
@@ -59,6 +159,7 @@ class TransformerAttention(nn.Module):
         v: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
         use_cache: bool = False,
+        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -67,9 +168,12 @@ class TransformerAttention(nn.Module):
             v: (batch_size, kv_len, d_model) value embeddings
             attn_mask: optional attention mask for scaled_dot_product_attention
                         (True indicates values to participate in attention)
-            use_cache: if True, write new K/V into the module cache and attend
-                over the full cache; if False and the cache is non-empty, attend
-                to cache + current K/V without writing
+            use_cache: if True, attend to self.cache and append newly
+                projected K/V (requires init_cache). If False, ignore
+                self.cache entirely.
+            past_kv: optional explicit (k, v) prefix to prepend (e.g.
+                cache.k[:, :, :start]). Mutually exclusive with use_cache;
+                does not write.
         Returns:
             (batch_size, q_len, d_model) attended embeddings
         """
@@ -82,15 +186,35 @@ class TransformerAttention(nn.Module):
 
         # (batch_size, seq_len, d_model) -> (batch_size, nhead, seq_len, head_dim)
         q = q.view(batch_size, q_len, self.nhead, self.head_dim).transpose(1, 2)
-        k = k.view(batch_size, kv_len, self.nhead, self.head_dim).transpose(1, 2)
-        v = v.view(batch_size, kv_len, self.nhead, self.head_dim).transpose(1, 2)
+        k_new = k.view(batch_size, kv_len, self.nhead, self.head_dim).transpose(1, 2)
+        v_new = v.view(batch_size, kv_len, self.nhead, self.head_dim).transpose(1, 2)
 
-        if self.cache_k is not None and self.cache_k.shape[0] == batch_size:
-            k = torch.cat([self.cache_k, k], dim=2)
-            v = torch.cat([self.cache_v, v], dim=2)
-            
+        if use_cache and past_kv is not None:
+            raise ValueError("use_cache and past_kv are mutually exclusive")
+
         if use_cache:
-            self.cache_k, self.cache_v = k, v
+            if self.cache is None:
+                raise RuntimeError(
+                    "KV cache not initialized; call init_cache(batch_size, max_len) first"
+                )
+            if self.cache.k.shape[0] != batch_size:
+                raise ValueError(
+                    f"cache batch size {self.cache.k.shape[0]} != input batch {batch_size}; "
+                    "call init_cache(...) again"
+                )
+            if self.cache.length > 0:
+                past_k, past_v = self.cache.view()
+                k = torch.cat([past_k, k_new], dim=2)
+                v = torch.cat([past_v, v_new], dim=2)
+            else:
+                k, v = k_new, v_new
+            self.cache.append(k_new, v_new)
+        elif past_kv is not None:
+            past_k, past_v = past_kv
+            k = torch.cat([past_k, k_new], dim=2)
+            v = torch.cat([past_v, v_new], dim=2)
+        else:
+            k, v = k_new, v_new
 
         y = F.scaled_dot_product_attention(
             q,
@@ -162,22 +286,37 @@ class TransformerEncoderLayer(nn.Module):
         src: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
         use_cache: bool = False,
+        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """
         Args:
             src: (batch_size, seq_len, d_model) layer input.
             attn_mask: optional mask for self-attention (True = attend).
             use_cache: forwarded to self-attention KV cache.
+            past_kv: optional explicit K/V prefix (see TransformerAttention).
 
         Returns:
             (batch_size, seq_len, d_model) layer output.
         """
         x = src
         if self.norm_first:
-            x = x + self._sa_block(self.norm1(x), attn_mask, use_cache=use_cache)
+            x = x + self._sa_block(
+                self.norm1(x),
+                attn_mask,
+                use_cache=use_cache,
+                past_kv=past_kv,
+            )
             x = x + self._ff_block(self.norm2(x))
         else:
-            x = self.norm1(x + self._sa_block(x, attn_mask, use_cache=use_cache))
+            x = self.norm1(
+                x
+                + self._sa_block(
+                    x,
+                    attn_mask,
+                    use_cache=use_cache,
+                    past_kv=past_kv,
+                )
+            )
             x = self.norm2(x + self._ff_block(x))
         return x
 
@@ -186,10 +325,18 @@ class TransformerEncoderLayer(nn.Module):
         x: torch.Tensor,
         attn_mask: torch.Tensor | None,
         use_cache: bool = False,
+        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Self-attention sublayer with residual dropout."""
         return self.dropout1(
-            self.self_attn(x, x, x, attn_mask=attn_mask, use_cache=use_cache)
+            self.self_attn(
+                x,
+                x,
+                x,
+                attn_mask=attn_mask,
+                use_cache=use_cache,
+                past_kv=past_kv,
+            )
         )
 
     def _ff_block(self, x: torch.Tensor) -> torch.Tensor:
@@ -216,31 +363,59 @@ class TransformerEncoder(nn.Module):
         """Number of positions currently stored in the KV cache."""
         if not self.layers:
             return 0
-        cache_k = self.layers[0].self_attn.cache_k
-        return 0 if cache_k is None else cache_k.shape[2]
+        cache = self.layers[0].self_attn.cache
+        return 0 if cache is None else cache.length
+
+    def init_cache(
+        self,
+        batch_size: int,
+        max_len: int,
+        *,
+        device=None,
+        dtype=None,
+    ) -> None:
+        """Preallocate the KV cache on every layer."""
+        for layer in self.layers:
+            layer.self_attn.init_cache(
+                batch_size, max_len, device=device, dtype=dtype
+            )
 
     def reset_cache(self) -> None:
-        """Reset the KV cache write pointer on every layer."""
+        """Zero each layer's KV cache; keep storage."""
         for layer in self.layers:
             layer.self_attn.reset_cache()
+
+    def release_cache(self) -> None:
+        """Drop each layer's KV cache and free storage."""
+        for layer in self.layers:
+            layer.self_attn.release_cache()
 
     def forward(
         self,
         src: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
         use_cache: bool = False,
+        past_kv: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         """
         Args:
             src: (batch_size, seq_len, d_model) encoder input.
             attn_mask: optional attention mask shared across layers (True = attend).
-            use_cache: if True, write K/V into each layer's cache; if False and a
-                cache is present, attend to it without writing.
+            use_cache: if True, attend to each layer's cache and append new K/V.
+                If False, ignore module caches (plain attention unless past_kv).
+            past_kv: optional per-layer (k, v) prefixes to prepend without
+                writing (e.g. cache.k[:, :, :start] views).
 
         Returns:
             (batch_size, seq_len, d_model) encoder output.
         """
         output = src
-        for layer in self.layers:
-            output = layer(output, attn_mask=attn_mask, use_cache=use_cache)
+        for i, layer in enumerate(self.layers):
+            layer_past = None if past_kv is None else past_kv[i]
+            output = layer(
+                output,
+                attn_mask=attn_mask,
+                use_cache=use_cache,
+                past_kv=layer_past,
+            )
         return output
