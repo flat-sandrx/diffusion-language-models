@@ -9,7 +9,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .transformer import TransformerEncoder, TransformerEncoderLayer
+from .transformer import (
+    TransformerEncoder,
+    TransformerEncoderLayer,
+    attention_mask_key_padding,
+)
 
 
 class ARTransformer(nn.Module):
@@ -69,15 +73,18 @@ class ARTransformer(nn.Module):
     def forward(
         self,
         src: torch.Tensor,
-        attn_mask: torch.Tensor | None = None,
+        padding_mask: torch.Tensor | None = None,
         use_cache: bool = False,
     ) -> torch.Tensor:
         """
         Args:
             src: (batch_size, seq_len) token ids
-            attn_mask: optional attention mask (True = attend); defaults to causal
-                when the KV cache is empty
-            use_cache: if True, write into the encoder's KV cache
+            padding_mask: optional (batch, seq) mask (1/True = non-pad). Combined
+                with a causal mask on prefill (past_len == 0); ignored on
+                cached decode steps (q_len typically 1, no pad in the prompt
+                path used by generate).
+            use_cache: if True, attend to the cache and append new K/V
+                (requires encoder.init_cache first)
         Returns:
             logits: (batch_size, seq_len, vocab_size)
         """
@@ -87,8 +94,12 @@ class ARTransformer(nn.Module):
         if total_len > self.max_seq_len:
             raise ValueError(f"sequence length {total_len} > max_seq_len {self.max_seq_len}")
 
-        if attn_mask is None and past_len == 0:
+        attn_mask = None
+        if past_len == 0:
+            # (L, S) causal; optionally AND (B, 1, 1, S) non-pad keys → (B, 1, L, S)
             attn_mask = self.causal_mask[:seq_len, :seq_len]
+            if padding_mask is not None:
+                attn_mask = attention_mask_key_padding(attn_mask, padding_mask)
 
         x = self.encoder(
             self._embed(src, start=past_len),
@@ -103,15 +114,15 @@ class ARTransformer(nn.Module):
         model_kwargs: dict[str, Any] | None = None,
     ) -> torch.Tensor:
         """AR training objective: next-token CE on batch["input_ids"]."""
-        self.encoder.reset_cache()
+        self.encoder.release_cache()
         input_ids = batch["input_ids"]
-        seq_len = input_ids.shape[1]
-        attn_mask = self.causal_mask[:seq_len, :seq_len]
-        if "attention_mask" in batch:
-            # (L, S) causal AND (B, 1, 1, S) non-pad keys → (B, 1, L, S)
-            attn_mask = attn_mask & batch["attention_mask"].bool()[:, None, None, :]
+        padding_mask = batch.get("attention_mask")
 
-        logits = self(src=input_ids, attn_mask=attn_mask, **(model_kwargs or {}))
+        logits = self(
+            src=input_ids,
+            padding_mask=padding_mask,
+            **(model_kwargs or {}),
+        )
         shift_logits = logits[:, :-1, :].contiguous()
         shift_src = input_ids[:, 1:].contiguous()
         return self.loss_fn(
@@ -132,7 +143,12 @@ class ARTransformer(nn.Module):
             raise ValueError("temperature must be non-negative")
 
         self.eval()
-        self.encoder.reset_cache()
+        self.encoder.init_cache(
+            input_ids.shape[0],
+            self.max_seq_len,
+            device=input_ids.device,
+            dtype=self.tok_emb.weight.dtype,
+        )
 
         logits = self(input_ids, use_cache=True)[:, -1, :]
 
