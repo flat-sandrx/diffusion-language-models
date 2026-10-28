@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -82,6 +84,7 @@ class Trainer:
         self.device = device
         self.epoch = 0
         self.best_val_loss = float("inf")
+        self.history: list[dict[str, float | int]] = []
 
     def __call__(
         self,
@@ -90,6 +93,7 @@ class Trainer:
         val_data: DataLoader,
         epochs: int,
         model_save: Callable[[torch.nn.Module], None] | None = None,
+        metrics_path: str | Path | None = None,
         **model_kwargs: Any,
     ) -> float:
         """
@@ -100,10 +104,12 @@ class Trainer:
         :param val_data: validation dataloader
         :param epochs: number of epochs
         :param model_save: called when validation loss improves
+        :param metrics_path: if set, rewrite epoch metrics JSON after each epoch
         :param model_kwargs: forwarded to model.compute_loss / model forward
         :return: best validation loss
         """
         self.best_val_loss = float("inf")
+        self.history = []
 
         model.to(self.device)
         for epoch in range(epochs):
@@ -118,11 +124,27 @@ class Trainer:
                 if model_save is not None:
                     model_save(model)
 
+            train_ppl = math.exp(train_loss)
+            val_ppl = math.exp(val_loss)
+            self.history.append(
+                {
+                    "epoch": self.epoch,
+                    "train_loss": train_loss,
+                    "train_perplexity": train_ppl,
+                    "val_loss": val_loss,
+                    "val_perplexity": val_ppl,
+                }
+            )
+            if metrics_path is not None:
+                path = Path(metrics_path)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(self.history, indent=2))
+
             logging.info("epoch\t%s", self.epoch)
             logging.info("\ttrain loss\t%s", train_loss)
-            logging.info("\ttrain perplexity\t%s", math.exp(train_loss))
+            logging.info("\ttrain perplexity\t%s", train_ppl)
             logging.info("\tval loss\t%s", val_loss)
-            logging.info("\tval perplexity\t%s", math.exp(val_loss))
+            logging.info("\tval perplexity\t%s", val_ppl)
 
         return self.best_val_loss
 
