@@ -25,6 +25,63 @@ def attention_mask_key_padding(
     return attn_mask & padding_mask.bool()[:, None, None, :]
 
 
+class SinusoidalPositionEncoding(nn.Module):
+    """Absolute sinusoidal position encodings
+
+    PE(pos, 2i)   = sin(pos / 10000^(2i/d_model))
+    PE(pos, 2i+1) = cos(pos / 10000^(2i/d_model))
+
+    The table is a non-persistent buffer.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        max_len: int = 512,
+        *,
+        device=None,
+        dtype=None,
+    ):
+        """
+        Args:
+            d_model: embedding dimension (must be even so sin/cos pair evenly).
+            max_len: number of positions to precompute.
+            device: optional device for the PE buffer.
+            dtype: optional dtype for the PE buffer.
+        """
+        super().__init__()
+        assert d_model % 2 == 0, f"d_model must be even, got {d_model}"
+        if dtype is None:
+            dtype = torch.float32
+        pe = torch.zeros(max_len, d_model, device=device, dtype=dtype)
+        pos = torch.arange(max_len, device=device, dtype=dtype).unsqueeze(1)
+        embedding_index = torch.arange(0, d_model, 2, device=device, dtype=dtype)
+        denom = 10000.0 ** (embedding_index / d_model)
+        pe[:, 0::2] = torch.sin(pos / denom)
+        pe[:, 1::2] = torch.cos(pos / denom)
+        self.register_buffer("pe", pe, persistent=False)
+        self.max_len = max_len
+        self.d_model = d_model
+
+    def forward(self, x: torch.Tensor, start: int = 0) -> torch.Tensor:
+        """Add position encodings to token embeddings.
+
+        Args:
+            x: (batch, seq_len, d_model) token embeddings.
+            start: absolute position of the first token (for cached decode).
+
+        Returns:
+            (batch, seq_len, d_model) embeddings + PE.
+        """
+        seq_len = x.shape[1]
+        end = start + seq_len
+        if end > self.max_len:
+            raise ValueError(
+                f"position end {end} exceeds max_len {self.max_len}"
+            )
+        return x + self.pe[start:end]
+
+
 class KVCache:
     """Preallocated per-layer K/V store with a write length cursor."""
 

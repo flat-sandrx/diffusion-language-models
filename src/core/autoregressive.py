@@ -10,6 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .transformer import (
+    SinusoidalPositionEncoding,
     TransformerEncoder,
     TransformerEncoderLayer,
     attention_mask_key_padding,
@@ -41,7 +42,7 @@ class ARTransformer(nn.Module):
         self.loss_fn = loss_fn or nn.CrossEntropyLoss(ignore_index=pad_token_id)
 
         self.tok_emb = nn.Embedding(vocab_size, d_model, padding_idx=pad_token_id)
-        self.pos_emb = nn.Embedding(max_seq_len, d_model)
+        self.pos_emb = SinusoidalPositionEncoding(d_model, max_seq_len)
         self.drop = nn.Dropout(dropout)
 
         encoder_layer = TransformerEncoderLayer(
@@ -66,9 +67,7 @@ class ARTransformer(nn.Module):
 
     def _embed(self, token_ids: torch.Tensor, start: int = 0) -> torch.Tensor:
         """Token + absolute position embeddings with dropout."""
-        seq_len = token_ids.shape[1]
-        positions = torch.arange(start, start + seq_len, device=token_ids.device)
-        return self.drop(self.tok_emb(token_ids) + self.pos_emb(positions))
+        return self.drop(self.pos_emb(self.tok_emb(token_ids), start=start))
 
     def forward(
         self,
