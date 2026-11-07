@@ -1,6 +1,6 @@
 import torch.nn as nn
 import torch.nn.functional as F
-from .set_diffusion import apply_rope
+from core.rope import apply_rope
 
 class Attention(nn.Module):
     def __init__(self, d: int, h: int):

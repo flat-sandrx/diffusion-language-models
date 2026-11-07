@@ -8,6 +8,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .rope import apply_rope
+
 
 def attention_mask_key_padding(
     attn_mask: torch.Tensor,
@@ -217,6 +219,7 @@ class TransformerAttention(nn.Module):
         attn_mask: torch.Tensor | None = None,
         use_cache: bool = False,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        rope: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -231,6 +234,8 @@ class TransformerAttention(nn.Module):
             past_kv: optional explicit (k, v) prefix to prepend (e.g.
                 cache.k[:, :, :start]). Mutually exclusive with use_cache;
                 does not write.
+            rope: optional (cos, sin, pos) rotary embedding applied to q and k_new,
+                with pos of shape (batch_size, seq_len) (q_len == kv_len)
         Returns:
             (batch_size, q_len, d_model) attended embeddings
         """
@@ -248,6 +253,10 @@ class TransformerAttention(nn.Module):
 
         if use_cache and past_kv is not None:
             raise ValueError("use_cache and past_kv are mutually exclusive")
+
+        if rope is not None:
+            q = apply_rope(q, *rope)
+            k_new = apply_rope(k_new, *rope)
 
         if use_cache:
             if self.cache is None:
@@ -344,6 +353,7 @@ class TransformerEncoderLayer(nn.Module):
         attn_mask: torch.Tensor | None = None,
         use_cache: bool = False,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        rope: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -351,6 +361,7 @@ class TransformerEncoderLayer(nn.Module):
             attn_mask: optional mask for self-attention (True = attend).
             use_cache: forwarded to self-attention KV cache.
             past_kv: optional explicit K/V prefix (see TransformerAttention).
+            rope: optional (cos, sin, pos) forwarded to self-attention.
 
         Returns:
             (batch_size, seq_len, d_model) layer output.
@@ -362,6 +373,7 @@ class TransformerEncoderLayer(nn.Module):
                 attn_mask,
                 use_cache=use_cache,
                 past_kv=past_kv,
+                rope=rope,
             )
             x = x + self._ff_block(self.norm2(x))
         else:
@@ -372,6 +384,7 @@ class TransformerEncoderLayer(nn.Module):
                     attn_mask,
                     use_cache=use_cache,
                     past_kv=past_kv,
+                    rope=rope,
                 )
             )
             x = self.norm2(x + self._ff_block(x))
@@ -383,6 +396,7 @@ class TransformerEncoderLayer(nn.Module):
         attn_mask: torch.Tensor | None,
         use_cache: bool = False,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+        rope: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Self-attention sublayer with residual dropout."""
         return self.dropout1(
@@ -393,6 +407,7 @@ class TransformerEncoderLayer(nn.Module):
                 attn_mask=attn_mask,
                 use_cache=use_cache,
                 past_kv=past_kv,
+                rope=rope,
             )
         )
 
@@ -453,6 +468,7 @@ class TransformerEncoder(nn.Module):
         attn_mask: torch.Tensor | None = None,
         use_cache: bool = False,
         past_kv: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        rope: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -462,6 +478,8 @@ class TransformerEncoder(nn.Module):
                 If False, ignore module caches (plain attention unless past_kv).
             past_kv: optional per-layer (k, v) prefixes to prepend without
                 writing (e.g. cache.k[:, :, :start] views).
+            rope: optional (cos, sin, pos) rotary embedding shared across layers.
+            rope: optional (cos, sin, pos) rotary embedding shared across layers.
 
         Returns:
             (batch_size, seq_len, d_model) encoder output.
@@ -474,5 +492,6 @@ class TransformerEncoder(nn.Module):
                 attn_mask=attn_mask,
                 use_cache=use_cache,
                 past_kv=layer_past,
+                rope=rope,
             )
         return output

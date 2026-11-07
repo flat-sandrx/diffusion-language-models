@@ -28,7 +28,7 @@ def get_wk(L: int, S, Nov):
 
 def input_builder(x: torch.Tensor, order: torch.Tensor, mask_id: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     B = x.size(0)
-    x_perm = x[torch.arange(B).unsqueeze(1), order]
+    x_perm = x[torch.arange(B, device=x.device).unsqueeze(1), order]
     targets = x_perm
 
     inputs_1 = x_perm
@@ -48,34 +48,14 @@ def attention_mask_builder(L: int) -> torch.Tensor:
     down_right = torch.diag(torch.ones(L), diagonal=0)
     return torch.cat((torch.cat((up_left, up_right), dim=1), torch.cat((down_left, down_right), dim=1)), dim=0).to(torch.bool)
 
-def rope_cache(head_dim: int, max_pos: int, base: float = 10000.0):
-    # 0, 2, 4, ... (hd/2 values)
-    i = torch.arange(0, head_dim, 2).float()          
-    # (hd/2,)
-    inv_freq = 1.0 / (base ** (i / head_dim))         
-    # (max_pos,)
-    pos = torch.arange(max_pos).float()               
-    # (max_pos, hd/2)
-    angles = torch.outer(pos, inv_freq)               
-    return angles.cos(), angles.sin()
-
-def apply_rope(x, cos, sin, pos):
-    # x: (B, h, T, hd), pos: (B, T)
-     # (B, 1, T, hd/2)
-    c = cos[pos][:, None]
-    # (B, 1, T, hd/2)
-    s = sin[pos][:, None]              
-    # each (B, h, T, hd/2)
-    x1, x2 = x.chunk(2, dim=-1)        
-    return torch.cat((x1 * c - x2 * s,
-                      x1 * s + x2 * c), dim=-1)
-
 def set_diffusion_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
     L = targets.size(1)
     # (B, L, V): mask-query outputs
     q = logits[:, L:]                                       
     # (B*L, V), (B*L,)
     return F.cross_entropy(q.reshape(-1, q.size(-1)),targets.reshape(-1))
+
+
 
 #if __name__ == "__main__":
 #    B = 10
