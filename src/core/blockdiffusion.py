@@ -41,7 +41,7 @@ def clipped_noise_schedule(
       the mask-rate interval (appendix training formula).
 
     - continuous: a schedule on diffusion time with alpha(0) = 1,
-      alpha(1) = 0 — flat outside [beta, omega], linear inside:
+      alpha(1) = 0  flat outside [beta, omega], linear inside:
       alpha(t) = clamp((omega - t) / (omega - beta), 0, 1), so
       alpha' ≈ 1 / (beta - omega) on the active interval.
 
@@ -138,38 +138,43 @@ def absorbing_diffusion_matrix(
 def forward_process(
     input_ids: torch.Tensor,
     mask_token_id: int,
-    alpha: float,
+    alpha: float | torch.Tensor,
     vocab_size: int,
 ) -> torch.Tensor:
-    """Forward process q(x_t | x) = Cat(x_t; Q_bar_t x).
+    """Absorbing-mask forward process via Bernoulli masking.
 
-    For the absorbing-mask process, the marginal Q_bar_t has the same form as
-    Q_t with survival probability alpha.
+    Keep each non-mask token with probability alpha, else replace with
+    mask_token_id ([MASK] is absorbing). Same law as Cat(x_t; Q_bar_t x).
 
     Args:
         input_ids: (batch, seq) clean token ids.
         mask_token_id: absorbing mask index m.
-        alpha: survival probability (probability of remaining unmasked).
+        alpha: survival probability scalar or (batch,) per example.
         vocab_size: vocabulary size V.
 
     Returns:
         (batch, seq) noisy token ids x_t.
     """
-    alpha = float(alpha)
-    if not 0.0 <= alpha <= 1.0:
-        raise ValueError(f"alpha must be in [0, 1], got {alpha}")
+    if not 0 <= mask_token_id < vocab_size:
+        raise ValueError("mask_token_id must be in [0, vocab_size)")
+    batch = input_ids.shape[0]
+    if torch.is_tensor(alpha):
+        alpha_t = alpha.to(device=input_ids.device, dtype=torch.float32)
+        if alpha_t.ndim == 0:
+            alpha_t = alpha_t.expand(batch)
+        elif alpha_t.shape != (batch,):
+            raise ValueError(f"alpha must be scalar or shape {(batch,)}, got {tuple(alpha_t.shape)}")
+        if not bool(((alpha_t >= 0.0) & (alpha_t <= 1.0)).all()):
+            raise ValueError("alpha must be in [0, 1]")
+    else:
+        alpha_f = float(alpha)
+        if not 0.0 <= alpha_f <= 1.0:
+            raise ValueError(f"alpha must be in [0, 1], got {alpha_f}")
+        alpha_t = torch.full((batch,), alpha_f, device=input_ids.device)
 
-    q_bar = absorbing_diffusion_matrix(
-        alpha,
-        vocab_size,
-        mask_token_id,
-        device=input_ids.device,
-        dtype=torch.float32,
-    )
-    # Column x of Q_bar_t is the categorical over x_t | x
-    probs = q_bar[:, input_ids].permute(1, 2, 0).contiguous()
-    flat = probs.view(-1, vocab_size)
-    return torch.multinomial(flat, num_samples=1).view_as(input_ids)
+    keep = torch.rand(input_ids.shape, device=input_ids.device) < alpha_t.unsqueeze(1)
+    already_mask = input_ids == mask_token_id
+    return torch.where(keep | already_mask, input_ids, torch.full_like(input_ids, mask_token_id))
 
 
 def mask_noise(
@@ -303,13 +308,13 @@ class BlockDiffusionTransformer(nn.Module):
     def _noise_blocks(
         self, input_ids: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Sample per-block times and apply the Q_bar_t forward process.
+        """Sample per-example, per-block times and apply the Q_bar_t forward process.
 
         Returns:
             noisy_ids: (batch, seq) tokens after absorbing noise.
             masked: (batch, seq) True where the forward process produced [MASK].
-            nelbo_weight: (batch, seq) per-token alpha' / (1 - alpha) for the
-                block's sampled noise level (broadcast across the block).
+            nelbo_weight: (batch, seq) per-token alpha' / (1 - alpha) for each
+                example's sampled noise level (broadcast across the block).
         """
         batch, seq_len = input_ids.shape
         num_blocks = seq_len // self.block_size
@@ -319,22 +324,19 @@ class BlockDiffusionTransformer(nn.Module):
         for b in range(num_blocks):
             start = b * self.block_size
             end = start + self.block_size
-            t = float(torch.rand((), device=input_ids.device).item())
-            alpha = float(
-                clipped_noise_schedule(
-                    t,
-                    beta=self.noise_beta,
-                    omega=self.noise_omega,
-                    kind=self.noise_schedule_kind,
-                )
+            # Independent t ~ U[0, 1] per sequence (shared across tokens in the block)
+            t = torch.rand(batch, device=input_ids.device)
+            alpha = clipped_noise_schedule(
+                t,
+                beta=self.noise_beta,
+                omega=self.noise_omega,
+                kind=self.noise_schedule_kind,
             )
-            weight = float(
-                clipped_nelbo_weight(
-                    t,
-                    beta=self.noise_beta,
-                    omega=self.noise_omega,
-                    kind=self.noise_schedule_kind,
-                )
+            weight = clipped_nelbo_weight(
+                t,
+                beta=self.noise_beta,
+                omega=self.noise_omega,
+                kind=self.noise_schedule_kind,
             )
             noisy_ids[:, start:end] = forward_process(
                 input_ids[:, start:end],
@@ -342,7 +344,7 @@ class BlockDiffusionTransformer(nn.Module):
                 alpha,
                 self.vocab_size,
             )
-            nelbo_weight[:, start:end] = weight
+            nelbo_weight[:, start:end] = weight.unsqueeze(1)
 
         masked = noisy_ids == self.mask_token_id
         return noisy_ids, masked, nelbo_weight
