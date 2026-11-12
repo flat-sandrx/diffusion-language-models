@@ -174,5 +174,7 @@ class ARTransformer(nn.Module):
 
             logits = self(next_id, use_cache=True)[:, -1, :]
 
+        self.encoder.release_cache()
+
         return input_ids
 
