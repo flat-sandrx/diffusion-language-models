@@ -473,3 +473,208 @@ class BlockDiffusionTransformer(nn.Module):
 
         # (batch,) per-sequence NELBO, then 1/K mean
         return (per_token * token_mask).sum(dim=-1).mean()
+
+    def _probs_from_logits(
+        self,
+        logits: torch.Tensor,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+    ) -> torch.Tensor:
+        """Categorical over clean tokens; [MASK] gets probability 0."""
+        logits = logits.clone()
+        logits[..., self.mask_token_id] = float("-inf")
+
+        if temperature == 0:
+            return F.one_hot(logits.argmax(dim=-1), self.vocab_size).to(logits.dtype)
+
+        step_logits = logits / temperature
+        if top_k is not None:
+            k = min(top_k, step_logits.size(-1))
+            values, _ = torch.topk(step_logits, k, dim=-1)
+            step_logits = step_logits.clone()
+            step_logits[step_logits < values[..., -1, None]] = float("-inf")
+        return F.softmax(step_logits, dim=-1)
+
+    def _predict_block_logits(
+        self,
+        noisy_block: torch.Tensor,
+        start: int,
+    ) -> torch.Tensor:
+        """Denoise one block using cached clean KV for earlier blocks."""
+        if start == 0:
+            past_kv = None
+        else:
+            past_kv = [
+                (layer.self_attn.cache.k[:, :, :start], layer.self_attn.cache.v[:, :, :start])
+                for layer in self.encoder.layers
+            ]
+        h = self.encoder(
+            self._embed(noisy_block, start=start),
+            attn_mask=None,
+            use_cache=False,
+            past_kv=past_kv,
+        )
+        return self.lm_head(self.ln_f(h))
+
+    def _append_clean_kv(self, clean_block: torch.Tensor, start: int) -> None:
+        """Cache clean K/V for a finished block."""
+        self.encoder(
+            self._embed(clean_block, start=start),
+            attn_mask=None,
+            use_cache=True,
+        )
+
+    def _absorbing_reverse_step(
+        self,
+        x_t: torch.Tensor,
+        p_x0: torch.Tensor,
+        alpha_t: float,
+        alpha_s: float,
+        *,
+        eps: float = 1e-6,
+    ) -> torch.Tensor:
+        """One absorbing reverse step; unmasked tokens are copied through."""
+        if not 0.0 <= alpha_t <= 1.0:
+            raise ValueError(f"alpha_t must be in [0, 1], got {alpha_t}")
+        if not 0.0 <= alpha_s <= 1.0:
+            raise ValueError(f"alpha_s must be in [0, 1], got {alpha_s}")
+        if alpha_s < alpha_t:
+            raise ValueError(
+                f"require alpha_s >= alpha_t for a reverse step, got "
+                f"alpha_t={alpha_t}, alpha_s={alpha_s}"
+            )
+
+        move_t = 1.0 - alpha_t
+        move_s = 1.0 - alpha_s
+        if move_t <= eps:
+            return x_t
+
+        mask_prob = move_s / move_t
+        q_xs = p_x0 * (1.0 - mask_prob)
+        q_xs = q_xs.clone()
+        q_xs[:, :, self.mask_token_id] = mask_prob
+
+        flat = q_xs.reshape(-1, self.vocab_size)
+        x_s = torch.multinomial(flat.clamp_min(0.0), num_samples=1).view_as(x_t)
+        return torch.where(x_t != self.mask_token_id, x_t, x_s)
+
+    def _sample_block(
+        self,
+        batch_size: int,
+        start: int,
+        num_steps: int,
+        temperature: float,
+        top_k: int | None,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Reverse-denoise one block from all-[MASK] (Alg. 2 Sample)."""
+        x = torch.full(
+            (batch_size, self.block_size),
+            self.mask_token_id,
+            dtype=torch.long,
+            device=device,
+        )
+
+        if self.noise_schedule_kind == "continuous":
+            timesteps = torch.linspace(
+                self.noise_omega, self.noise_beta, num_steps + 1, device=device
+            )
+        else:
+            timesteps = torch.linspace(1.0, 0.0, num_steps + 1, device=device)
+
+        schedule_kwargs = dict(
+            beta=self.noise_beta,
+            omega=self.noise_omega,
+            kind=self.noise_schedule_kind,
+        )
+
+        for i in range(num_steps):
+            t = float(timesteps[i].item())
+            s = float(timesteps[i + 1].item())
+            alpha_t = float(clipped_noise_schedule(t, **schedule_kwargs))
+            alpha_s = float(clipped_noise_schedule(s, **schedule_kwargs))
+            p_x0 = self._probs_from_logits(
+                self._predict_block_logits(x, start),
+                temperature=temperature,
+                top_k=top_k,
+            )
+            x = self._absorbing_reverse_step(x, p_x0, alpha_t, alpha_s)
+
+        if (x == self.mask_token_id).any():
+            p_x0 = self._probs_from_logits(
+                self._predict_block_logits(x, start),
+                temperature=temperature,
+                top_k=top_k,
+            )
+            flat = p_x0.reshape(-1, self.vocab_size)
+            x0 = torch.multinomial(flat.clamp_min(0.0), num_samples=1).view_as(x)
+            x = torch.where(x == self.mask_token_id, x0, x)
+
+        return x
+
+    @torch.no_grad()
+    def generate(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int = 50,
+        num_steps: int = 128,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+        eos_token_id: int | None = None,
+    ) -> torch.Tensor:
+        """Block diffusion sampling (Alg. 2): sample one block at a time."""
+        if temperature < 0:
+            raise ValueError("temperature must be non-negative")
+        if num_steps < 1:
+            raise ValueError("num_steps must be >= 1")
+        if max_new_tokens < 0:
+            raise ValueError("max_new_tokens must be non-negative")
+        if input_ids.ndim != 2:
+            raise ValueError("input_ids must have shape (batch, seq)")
+
+        self.eval()
+
+        batch_size, device = input_ids.shape[0], input_ids.device
+        out = input_ids
+        rem = out.shape[1] % self.block_size
+        if rem:
+            out = F.pad(out, (0, self.block_size - rem), value=self.pad_token_id)
+        if out.shape[1] > self.max_seq_len:
+            raise ValueError(
+                f"prompt length {out.shape[1]} exceeds max_seq_len {self.max_seq_len}"
+            )
+
+        num_new_blocks = min(
+            (max_new_tokens + self.block_size - 1) // self.block_size,
+            (self.max_seq_len - out.shape[1]) // self.block_size,
+        )
+
+        self.encoder.init_cache(
+            batch_size,
+            self.max_seq_len,
+            device=device,
+            dtype=self.tok_emb.weight.dtype,
+        )
+        try:
+            # Cache clean KV for the prompt
+            for start in range(0, out.shape[1], self.block_size):
+                self._append_clean_kv(out[:, start : start + self.block_size], start)
+
+            for _ in range(num_new_blocks):
+                start = out.shape[1]
+                block = self._sample_block(
+                    batch_size,
+                    start,
+                    num_steps=num_steps,
+                    temperature=temperature,
+                    top_k=top_k,
+                    device=device,
+                )
+                self._append_clean_kv(block, start)
+                out = torch.cat((out, block), dim=1)
+                if eos_token_id is not None and (block == eos_token_id).any(dim=-1).all():
+                    break
+        finally:
+            self.encoder.release_cache()
+
+        return out
