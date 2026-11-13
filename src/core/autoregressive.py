@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -128,6 +129,10 @@ class ARTransformer(nn.Module):
             shift_logits.view(-1, self.vocab_size),
             shift_src.view(-1),
         )
+
+    def perplexity_from_loss(self, loss: float) -> float:
+        """Per-token perplexity; AR loss is already mean NLL."""
+        return math.exp(loss)
 
     @torch.no_grad()
     def generate(

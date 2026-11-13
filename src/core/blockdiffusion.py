@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
@@ -13,7 +14,7 @@ from .transformer import (
     TransformerEncoder,
     TransformerEncoderLayer,
     attention_mask_key_padding,
-    SinusoidalPositionEncoding
+    SinusoidalPositionEncoding,
 )
 
 ClippedScheduleKind = Literal["uniform", "continuous"]
@@ -473,6 +474,10 @@ class BlockDiffusionTransformer(nn.Module):
 
         # (batch,) per-sequence NELBO, then 1/K mean
         return (per_token * token_mask).sum(dim=-1).mean()
+
+    def perplexity_from_loss(self, loss: float) -> float:
+        """Per-token PPL upper bound: exp(L_BD / L)."""
+        return math.exp(loss / self.max_seq_len)
 
     def _probs_from_logits(
         self,
