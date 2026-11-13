@@ -449,10 +449,8 @@ class BlockDiffusionTransformer(nn.Module):
     ) -> torch.Tensor:
         """BD3-LM NELBO: weighted masked log-likelihood under the clipped schedule.
 
-        Estimates
-        sum_b E_t E_q [ (alpha'_t / (1 - alpha_t)) log p_theta(x^b | x_t^b, x^{<b}) ]
-        with SUBS-style masking (only [MASK] positions contribute) and mean over
-        valid tokens (batch attention_mask used as padding_mask).
+        Per sequence: sum weighted log-probs over masked, non-pad tokens (Eq. 8).
+        Per batch: mean over sequences (Eq. 9's 1/K).
         """
         input_ids = batch["input_ids"]
         padding_mask = batch.get("attention_mask")
@@ -473,4 +471,5 @@ class BlockDiffusionTransformer(nn.Module):
         else:
             token_mask = padding_mask.float()
 
-        return (per_token * token_mask).sum() / token_mask.sum().clamp_min(1.0)
+        # (batch,) per-sequence NELBO, then 1/K mean
+        return (per_token * token_mask).sum(dim=-1).mean()
