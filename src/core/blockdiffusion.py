@@ -107,35 +107,6 @@ def clipped_nelbo_weight(
     raise ValueError(f"Unknown clipped schedule kind: {kind!r}")
 
 
-def absorbing_diffusion_matrix(
-    alpha: float,
-    vocab_size: int,
-    mask_token_id: int,
-    *,
-    device: torch.device | None = None,
-    dtype: torch.dtype = torch.float32,
-) -> torch.Tensor:
-    """Absorbing-mask diffusion matrix Q_t.
-
-    Columns are categorical parameters for
-    q(x_t | x_s) = Cat(x_t; Q_t @ one_hot(x_s)):
-
-    - non-mask j: stay at j with probability alpha, move to mask with 1 - alpha;
-    - mask state is absorbing (Q[m, m] = 1).
-    """
-    if not 0.0 <= alpha <= 1.0:
-        raise ValueError(f"alpha must be in [0, 1], got {alpha}")
-    if not 0 <= mask_token_id < vocab_size:
-        raise ValueError("mask_token_id must be in [0, vocab_size)")
-
-    q = torch.zeros(vocab_size, vocab_size, device=device, dtype=dtype)
-    q.fill_diagonal_(alpha)
-    q[mask_token_id, :] = 1.0 - alpha
-    q[:, mask_token_id] = 0.0
-    q[mask_token_id, mask_token_id] = 1.0
-    return q
-
-
 def forward_process(
     input_ids: torch.Tensor,
     mask_token_id: int,
@@ -178,39 +149,6 @@ def forward_process(
     return torch.where(keep | already_mask, input_ids, torch.full_like(input_ids, mask_token_id))
 
 
-def mask_noise(
-    input_ids: torch.Tensor,
-    mask_token_id: int,
-    t: float,
-    schedule: Callable[..., float | torch.Tensor] = clipped_noise_schedule,
-    vocab_size: int | None = None,
-    **schedule_kwargs: Any,
-) -> tuple[torch.Tensor, float]:
-    """Apply the absorbing forward process at time t via Q_bar_t.
-
-    Args:
-        input_ids: (batch_size, seq_len) clean token IDs.
-        mask_token_id: ID of the [MASK] token.
-        t: Diffusion timestep in [0, 1].
-        schedule: Maps t to survival probability alpha.
-        vocab_size: Vocabulary size for Q_bar_t. Defaults to
-            max(input_ids.max(), mask_token_id) + 1.
-        **schedule_kwargs: Arguments forwarded to schedule.
-
-    Returns:
-        noisy_ids: Corrupted token IDs, same shape as input_ids.
-        alpha: Survival probability used in Q_bar_t.
-    """
-    alpha = schedule(t, **schedule_kwargs)
-    alpha = float(alpha.item() if torch.is_tensor(alpha) else alpha)
-
-    if vocab_size is None:
-        vocab_size = int(max(int(input_ids.max().item()), mask_token_id) + 1)
-
-    noisy_ids = forward_process(input_ids, mask_token_id, alpha, vocab_size)
-    return noisy_ids, alpha
-
-
 def block_causal_mask(
     seq_len: int,
     block_size: int,
@@ -234,6 +172,61 @@ def block_causal_mask(
     block_ids = positions // block_size
 
     return block_ids[None, :] <= block_ids[:, None]
+
+
+def block_diagonal_mask(
+    seq_len: int,
+    block_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Block-diagonal mask M_BD: attend only within the same block (True = attend)."""
+    positions = torch.arange(seq_len, device=device)
+    block_ids = positions // block_size
+    return block_ids[None, :] == block_ids[:, None]
+
+
+def offset_block_causal_mask(
+    seq_len: int,
+    block_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Offset block-causal mask M_OBC: attend only to earlier blocks (True = attend).
+
+    For query position i and key j: True iff block(j) < block(i).
+    Used so noisy block b can see clean context x^{<b}.
+    """
+    positions = torch.arange(seq_len, device=device)
+    block_ids = positions // block_size
+    return block_ids[None, :] < block_ids[:, None]
+
+
+def bd3_full_attention_mask(
+    seq_len: int,
+    block_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Specialized BD3 training mask M_full on concat(x_t, x).
+
+    Layout (True = attend)::
+
+        [[ M_BD , M_OBC ],
+         [  0   , M_BC  ]]
+
+    - M_BD:  noisy tokens attend within their own block
+    - M_OBC: noisy block b attends to clean tokens in blocks < b
+    - M_BC:  clean tokens use block-causal self-attention
+    - bottom-left: clean never attends to noisy
+    """
+    m_bd = block_diagonal_mask(seq_len, block_size, device)
+    m_obc = offset_block_causal_mask(seq_len, block_size, device)
+    m_bc = block_causal_mask(seq_len, block_size, device)
+
+    full = torch.zeros(2 * seq_len, 2 * seq_len, dtype=torch.bool, device=device)
+    full[:seq_len, :seq_len] = m_bd
+    full[:seq_len, seq_len:] = m_obc
+    full[seq_len:, seq_len:] = m_bc
+    return full
+
 
 class BlockDiffusionTransformer(nn.Module):
     """Block Diffusion Transformer."""
@@ -306,6 +299,14 @@ class BlockDiffusionTransformer(nn.Module):
         """Token + absolute position embeddings with dropout."""
         return self.drop(self.pos_emb(self.tok_emb(token_ids), start=start))
 
+    def _embed_pair(
+        self,
+        noisy_ids: torch.Tensor,
+        clean_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Embed concat(x_t, x) with shared absolute positions 0..L-1 on both halves."""
+        return torch.cat([self._embed(noisy_ids, start=0), self._embed(clean_ids, start=0)], dim=1)
+
     def _noise_blocks(
         self, input_ids: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -350,59 +351,16 @@ class BlockDiffusionTransformer(nn.Module):
         masked = noisy_ids == self.mask_token_id
         return noisy_ids, masked, nelbo_weight
 
-    def _denoise(
-        self,
-        noisy_ids: torch.Tensor,
-        padding_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Naive BD3-LM denoise: each noisy block attends to clean K^{1:b-1} + itself.
-
-        Assumes the encoder KV cache already holds clean K^{1:B}, V^{1:B}.
-        """
-        _, seq_len = noisy_ids.shape
-        self._check_seq_len(seq_len)
-        num_blocks = seq_len // self.block_size
-
-        logit_blocks: list[torch.Tensor] = []
-        for b in range(num_blocks):
-            start = b * self.block_size
-            end = start + self.block_size
-            attn_mask = None
-            if padding_mask is not None:
-                block_padding = (
-                    padding_mask[:, start:end]
-                    if start == 0
-                    else torch.cat(
-                        [padding_mask[:, :start], padding_mask[:, start:end]],
-                        dim=1,
-                    )
-                )
-                attn_mask = block_padding[:, None, None, :].bool()
-
-            if start == 0:
-                past_kv = None
-            else:
-                past_kv = [
-                    (layer.self_attn.cache.k[:, :, :start], layer.self_attn.cache.v[:, :, :start])
-                    for layer in self.encoder.layers
-                ]
-            h = self.encoder(
-                self._embed(noisy_ids[:, start:end], start=start),
-                attn_mask=attn_mask,
-                use_cache=False,
-                past_kv=past_kv,
-            )
-            logit_blocks.append(self.lm_head(self.ln_f(h)))
-
-        return torch.cat(logit_blocks, dim=1)
-
     def forward(
         self,
         input_ids: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
         return_diffusion_state: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Naive BD3-LM forward pass: noise blocks, cache clean KV under M_BC, denoise each block.
+        """Vectorized BD3-LM training forward (Suppl. B.6).
+
+        Noise blocks, concatenate x_t and x, run one encoder pass under M_full,
+        and read logits from the noisy half only.
 
         Args:
             input_ids: (batch, seq) clean token ids (seq % block_size == 0).
@@ -420,24 +378,17 @@ class BlockDiffusionTransformer(nn.Module):
 
         noisy_ids, masked, nelbo_weight = self._noise_blocks(input_ids)
 
-        # Precompute clean K^{1:B}, V^{1:B} with block-causal attention
-        clean_attn = block_causal_mask(seq_len, self.block_size, input_ids.device)
+        attn = bd3_full_attention_mask(seq_len, self.block_size, input_ids.device)
         if padding_mask is not None:
-            clean_attn = attention_mask_key_padding(clean_attn, padding_mask)
+            full_padding = torch.cat([padding_mask, padding_mask], dim=1)
+            attn = attention_mask_key_padding(attn, full_padding)
 
-        self.encoder.init_cache(
-            input_ids.shape[0],
-            self.max_seq_len,
-            device=input_ids.device,
-            dtype=self.tok_emb.weight.dtype,
+        h = self.encoder(
+            self._embed_pair(noisy_ids, input_ids),
+            attn_mask=attn,
+            use_cache=False,
         )
-        self.encoder(
-            self._embed(input_ids),
-            attn_mask=clean_attn,
-            use_cache=True,
-        )
-        logits = self._denoise(noisy_ids, padding_mask=padding_mask)
-        self.encoder.release_cache()
+        logits = self.lm_head(self.ln_f(h[:, :seq_len]))
 
         if return_diffusion_state:
             return logits, masked, nelbo_weight
@@ -451,7 +402,8 @@ class BlockDiffusionTransformer(nn.Module):
         """BD3-LM NELBO: weighted masked log-likelihood under the clipped schedule.
 
         Per sequence: sum weighted log-probs over masked, non-pad tokens (Eq. 8).
-        Per batch: mean over sequences (Eq. 9's 1/K).
+        Per batch: mean over sequences (Eq. 9's 1/K), then divide by mean valid
+        length so the returned scalar is the pad-aware rate
         """
         input_ids = batch["input_ids"]
         padding_mask = batch.get("attention_mask")
@@ -472,12 +424,14 @@ class BlockDiffusionTransformer(nn.Module):
         else:
             token_mask = padding_mask.float()
 
-        # (batch,) per-sequence NELBO, then 1/K mean
-        return (per_token * token_mask).sum(dim=-1).mean()
+        seq_nelbo = (per_token * token_mask).sum(dim=-1)  # Eq. 8
+        mean_nelbo = seq_nelbo.mean()  # Eq. 9
+        mean_len = token_mask.sum(dim=-1).mean().clamp_min(1.0)
+        return mean_nelbo / mean_len
 
     def perplexity_from_loss(self, loss: float) -> float:
-        """Per-token PPL upper bound: exp(L_BD / L)."""
-        return math.exp(loss / self.max_seq_len)
+        """Pad-aware NELBO PPL: exp(sum L_NELBO / sum L_j)."""
+        return math.exp(loss)
 
     def _probs_from_logits(
         self,
