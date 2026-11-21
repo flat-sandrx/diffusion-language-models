@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-import math
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -64,8 +64,8 @@ class Trainer:
     """
     Shared trainer for autoregressive and diffusion LMs.
 
-    Models own the training objective: model.compute_loss(batch, model_kwargs)
-    must return a scalar loss.
+    Models own the objective (compute_loss) and perplexity
+    (perplexity_from_loss).
     """
 
     def __init__(
@@ -114,18 +114,20 @@ class Trainer:
         model.to(self.device)
         for epoch in range(epochs):
             self.epoch = epoch + 1
+            t0 = time.perf_counter()
             train_loss = self.train_epoch(model, train_data, model_kwargs)
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             val_loss = self.validate(model, val_data, model_kwargs)
+            epoch_time_sec = time.perf_counter() - t0
 
             if val_loss < self.best_val_loss:
                 self.best_val_loss = val_loss
                 if model_save is not None:
                     model_save(model)
 
-            train_ppl = math.exp(train_loss)
-            val_ppl = math.exp(val_loss)
+            train_ppl = model.perplexity_from_loss(train_loss)
+            val_ppl = model.perplexity_from_loss(val_loss)
             self.history.append(
                 {
                     "epoch": self.epoch,
@@ -133,6 +135,7 @@ class Trainer:
                     "train_perplexity": train_ppl,
                     "val_loss": val_loss,
                     "val_perplexity": val_ppl,
+                    "epoch_time_sec": epoch_time_sec,
                 }
             )
             if metrics_path is not None:
@@ -145,6 +148,7 @@ class Trainer:
             logging.info("\ttrain perplexity\t%s", train_ppl)
             logging.info("\tval loss\t%s", val_loss)
             logging.info("\tval perplexity\t%s", val_ppl)
+            logging.info("\tepoch time (s)\t%s", epoch_time_sec)
 
         return self.best_val_loss
 
