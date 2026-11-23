@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
-import math
+import time
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -56,14 +58,15 @@ class ModelSaver:
 
     def __call__(self, model: torch.nn.Module):
         torch.save(model.state_dict(), self.path)
+        logging.info("saved checkpoint\t%s", self.path)
 
 
 class Trainer:
     """
     Shared trainer for autoregressive and diffusion LMs.
 
-    Models own the training objective: model.compute_loss(batch, model_kwargs)
-    must return a scalar loss.
+    Models own the objective (compute_loss) and perplexity
+    (perplexity_from_loss).
     """
 
     def __init__(
@@ -71,17 +74,21 @@ class Trainer:
         optimizer: torch.optim.Optimizer,
         scheduler: LRScheduler | None,
         device: torch.device,
+        max_grad_norm: float | None = None,
     ):
         """
         :param optimizer: optimizer used for parameter updates
         :param scheduler: optional LR scheduler stepped once per batch
         :param device: device used for training and validation
+        :param max_grad_norm: if set, clip the gradient norm to this value before each step
         """
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.device = device
+        self.max_grad_norm = max_grad_norm
         self.epoch = 0
         self.best_val_loss = float("inf")
+        self.history: list[dict[str, float | int]] = []
 
     def __call__(
         self,
@@ -90,6 +97,7 @@ class Trainer:
         val_data: DataLoader,
         epochs: int,
         model_save: Callable[[torch.nn.Module], None] | None = None,
+        metrics_path: str | Path | None = None,
         **model_kwargs: Any,
     ) -> float:
         """
@@ -100,29 +108,51 @@ class Trainer:
         :param val_data: validation dataloader
         :param epochs: number of epochs
         :param model_save: called when validation loss improves
+        :param metrics_path: if set, rewrite epoch metrics JSON after each epoch
         :param model_kwargs: forwarded to model.compute_loss / model forward
         :return: best validation loss
         """
         self.best_val_loss = float("inf")
+        self.history = []
 
         model.to(self.device)
         for epoch in range(epochs):
             self.epoch = epoch + 1
+            t0 = time.perf_counter()
             train_loss = self.train_epoch(model, train_data, model_kwargs)
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             val_loss = self.validate(model, val_data, model_kwargs)
+            epoch_time_sec = time.perf_counter() - t0
 
             if val_loss < self.best_val_loss:
                 self.best_val_loss = val_loss
                 if model_save is not None:
                     model_save(model)
 
+            train_ppl = model.perplexity_from_loss(train_loss)
+            val_ppl = model.perplexity_from_loss(val_loss)
+            self.history.append(
+                {
+                    "epoch": self.epoch,
+                    "train_loss": train_loss,
+                    "train_perplexity": train_ppl,
+                    "val_loss": val_loss,
+                    "val_perplexity": val_ppl,
+                    "epoch_time_sec": epoch_time_sec,
+                }
+            )
+            if metrics_path is not None:
+                path = Path(metrics_path)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(self.history, indent=2))
+
             logging.info("epoch\t%s", self.epoch)
             logging.info("\ttrain loss\t%s", train_loss)
-            logging.info("\ttrain perplexity\t%s", math.exp(train_loss))
+            logging.info("\ttrain perplexity\t%s", train_ppl)
             logging.info("\tval loss\t%s", val_loss)
-            logging.info("\tval perplexity\t%s", math.exp(val_loss))
+            logging.info("\tval perplexity\t%s", val_ppl)
+            logging.info("\tepoch time (s)\t%s", epoch_time_sec)
 
         return self.best_val_loss
 
@@ -152,6 +182,8 @@ class Trainer:
 
             loss = self.compute_loss(model, batch, model_kwargs)
             loss.backward()
+            if self.max_grad_norm is not None:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), self.max_grad_norm)
             self.optimizer.step()
             if self.scheduler is not None:
                 self.scheduler.step()
