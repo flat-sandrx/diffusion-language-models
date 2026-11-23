@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -144,6 +145,10 @@ class ARTransformer(nn.Module):
             shift_src.view(-1),
         )
 
+    def perplexity_from_loss(self, loss: float) -> float:
+        """Per-token perplexity; AR loss is already mean NLL."""
+        return math.exp(loss)
+
     @torch.no_grad()
     def generate(
         self,
@@ -179,6 +184,8 @@ class ARTransformer(nn.Module):
                 break
 
             logits = self(next_id, use_cache=True)[:, -1, :]
+
+        self.encoder.release_cache()
 
         return input_ids
 
