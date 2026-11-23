@@ -76,6 +76,7 @@ class SetDLM(nn.Module):
         max_new_tokens: int = 100,
         temperature: float = 1.0,
         top_k: int | None = None,
+        callback=None,
     ) -> torch.Tensor:
         """Extend (B, t) prompt ids left to right, one token per step, with a KV cache.
 
@@ -84,18 +85,20 @@ class SetDLM(nn.Module):
         content plus itself, without being written to the cache. Once the context
         reaches max_pos it slides over the last max_pos - 1 ids; RoPE positions
         shift with the window, so the cache is rebuilt at every step from then on.
+
+        callback, if given, is called with the (B, t + n) ids after each new token.
         """
         if temperature < 0:
             raise ValueError("temperature must be non-negative")
         self.eval()
-        self.encoder.reset_cache()
+        self.encoder.init_cache(input_ids.size(0), self.max_pos, device=input_ids.device,
+                                dtype=self.emb.weight.dtype)
         try:
-            return self._generate_cached(input_ids, max_new_tokens, temperature, top_k)
+            return self._generate_cached(input_ids, max_new_tokens, temperature, top_k, callback)
         finally:
-            # forward() attends to a non-empty cache, so never leave one behind
-            self.encoder.reset_cache()
+            self.encoder.release_cache()
 
-    def _generate_cached(self, input_ids, max_new_tokens, temperature, top_k):
+    def _generate_cached(self, input_ids, max_new_tokens, temperature, top_k, callback=None):
         L, B, dev = self.max_pos, input_ids.size(0), input_ids.device
         cached_start = 0
         for _ in range(max_new_tokens):
@@ -118,7 +121,10 @@ class SetDLM(nn.Module):
             # query at position t: sees the cached content and itself
             q = torch.full((B, 1), self.vocab_size, dtype=torch.long, device=dev)
             pos = torch.full((B, 1), t, dtype=torch.long, device=dev)
-            x = self.encoder(self.emb(q), use_cache=False, rope=(self.cos, self.sin, pos))
+            past = [layer.self_attn.cache.view() for layer in self.encoder.layers]
+            x = self.encoder(self.emb(q), use_cache=False, past_kv=past, rope=(self.cos, self.sin, pos))
             logits = self.head(self.norm(x))[:, 0]
             input_ids = torch.cat((input_ids, sample_logits(logits, temperature, top_k)), dim=1)
+            if callback is not None:
+                callback(input_ids)
         return input_ids
