@@ -548,6 +548,8 @@ class BlockDiffusionTransformer(nn.Module):
         )
 
         for i in range(num_steps):
+            if not (x == self.mask_token_id).any():
+                break
             t = float(timesteps[i].item())
             s = float(timesteps[i + 1].item())
             alpha_t = float(clipped_noise_schedule(t, **schedule_kwargs))
