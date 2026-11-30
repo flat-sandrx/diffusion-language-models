@@ -18,6 +18,21 @@ from .transformer import (
 )
 
 
+def sample_logits(
+    logits: torch.Tensor, temperature: float = 1.0, top_k: int | None = None
+) -> torch.Tensor:
+    """Sample one token id per row of (batch_size, vocab_size) logits; returns (batch_size, 1)."""
+    if temperature == 0:
+        return logits.argmax(dim=-1, keepdim=True)
+    step_logits = logits / temperature
+    if top_k is not None:
+        values, _ = torch.topk(step_logits, min(top_k, step_logits.size(-1)))
+        step_logits = step_logits.clone()
+        step_logits[step_logits < values[:, [-1]]] = float("-inf")
+    probs = F.softmax(step_logits, dim=-1)
+    return torch.multinomial(probs, num_samples=1)
+
+
 class ARTransformer(nn.Module):
     """Autoregressive Transformer"""
 
@@ -160,16 +175,7 @@ class ARTransformer(nn.Module):
             if input_ids.shape[1] >= self.max_seq_len:
                 break
 
-            if temperature == 0:
-                next_id = logits.argmax(dim=-1, keepdim=True)
-            else:
-                step_logits = logits / temperature
-                if top_k is not None:
-                    values, _ = torch.topk(step_logits, min(top_k, step_logits.size(-1)))
-                    step_logits = step_logits.clone()
-                    step_logits[step_logits < values[:, [-1]]] = float("-inf")
-                probs = F.softmax(step_logits, dim=-1)
-                next_id = torch.multinomial(probs, num_samples=1)
+            next_id = sample_logits(logits, temperature, top_k)
 
             input_ids = torch.cat((input_ids, next_id), dim=1)
             if eos_token_id is not None and (next_id == eos_token_id).all():

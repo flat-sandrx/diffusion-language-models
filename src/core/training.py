@@ -58,6 +58,7 @@ class ModelSaver:
 
     def __call__(self, model: torch.nn.Module):
         torch.save(model.state_dict(), self.path)
+        logging.info("saved checkpoint\t%s", self.path)
 
 
 class Trainer:
@@ -73,15 +74,18 @@ class Trainer:
         optimizer: torch.optim.Optimizer,
         scheduler: LRScheduler | None,
         device: torch.device,
+        max_grad_norm: float | None = None,
     ):
         """
         :param optimizer: optimizer used for parameter updates
         :param scheduler: optional LR scheduler stepped once per batch
         :param device: device used for training and validation
+        :param max_grad_norm: if set, clip the gradient norm to this value before each step
         """
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.device = device
+        self.max_grad_norm = max_grad_norm
         self.epoch = 0
         self.best_val_loss = float("inf")
         self.history: list[dict[str, float | int]] = []
@@ -178,6 +182,8 @@ class Trainer:
 
             loss = self.compute_loss(model, batch, model_kwargs)
             loss.backward()
+            if self.max_grad_norm is not None:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), self.max_grad_norm)
             self.optimizer.step()
             if self.scheduler is not None:
                 self.scheduler.step()
