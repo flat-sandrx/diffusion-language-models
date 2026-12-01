@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -68,6 +69,72 @@ class SetDLM(nn.Module):
         L = x.size(1)
         mask = attention_mask_builder(L).to(x.device)
         return set_diffusion_loss(self(inputs, pos, mask), targets)
+
+    def perplexity_from_loss(self, loss: float) -> float:
+        """exp of the mean masked-position NLL."""
+        return math.exp(loss)
+
+    @torch.no_grad()
+    def generate_window(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int = 100,
+        window: int = 16,
+        parallel: int = 4,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+        callback=None,
+    ) -> torch.Tensor:
+        """Sliding-window sampling of a single (1, t) prompt, several tokens per step.
+
+        The window holds the first `window` positions from the first unrevealed one; every
+        unrevealed position in it can be predicted. Each step queries all of them in one
+        pass (each query sees the revealed tokens and itself, never the other queries, as in
+        training), samples a token for each and keeps the `parallel` most confident ones.
+        Tokens are revealed in the order they are kept, like the permuted content in training.
+        Once the context exceeds max_pos, the oldest positions are dropped and RoPE positions shift.
+
+        callback, if given, is called as callback(revealed, queried) before every step and once
+        at the end: revealed maps position -> token id, queried lists the window's open positions.
+        """
+        if input_ids.size(0) != 1:
+            raise ValueError("generate_window supports a single prompt")
+        if temperature < 0:
+            raise ValueError("temperature must be non-negative")
+        window = max(1, min(window, self.max_pos))
+        parallel = max(1, parallel)
+        self.eval()
+        dev = input_ids.device
+        revealed = dict(enumerate(input_ids[0].tolist()))
+        order = list(revealed)  # positions in the order they were revealed
+        end = input_ids.size(1) + max_new_tokens
+
+        while len(revealed) < end:
+            first = next(p for p in range(end) if p not in revealed)
+            queried = [p for p in range(first, min(first + window, end)) if p not in revealed]
+            if callback is not None:
+                callback(revealed, queried)
+            base = max(0, first + window - self.max_pos)
+            content = [p for p in order if p >= base]
+            C, Q = len(content), len(queried)
+
+            inputs = torch.tensor([revealed[p] for p in content] + [self.vocab_size] * Q, device=dev)[None]
+            pos = torch.tensor([p - base for p in content + queried], device=dev)[None]
+            mask = torch.zeros(C + Q, C + Q, dtype=torch.bool, device=dev)
+            mask[:C, :C] = torch.tril(torch.ones(C, C, dtype=torch.bool, device=dev))
+            mask[C:, :C] = True
+            mask[C:, C:] = torch.eye(Q, dtype=torch.bool, device=dev)
+
+            logits = self(inputs, pos, mask)[0, C:]  # (Q, vocab)
+            sampled = sample_logits(logits, temperature, top_k)  # (Q, 1)
+            conf = F.softmax(logits, dim=-1).gather(-1, sampled)[:, 0]
+            for i in conf.topk(min(parallel, Q, end - len(revealed))).indices.tolist():
+                revealed[queried[i]] = int(sampled[i, 0])
+                order.append(queried[i])
+
+        if callback is not None:
+            callback(revealed, [])
+        return torch.tensor([[revealed[p] for p in range(end)]], device=dev)
 
     @torch.no_grad()
     def generate(

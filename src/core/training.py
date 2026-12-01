@@ -75,13 +75,16 @@ class Trainer:
         scheduler: LRScheduler | None,
         device: torch.device,
         max_grad_norm: float | None = None,
+        amp: bool = False,
     ):
         """
         :param optimizer: optimizer used for parameter updates
         :param scheduler: optional LR scheduler stepped once per batch
         :param device: device used for training and validation
         :param max_grad_norm: if set, clip the gradient norm to this value before each step
+        :param amp: run forward/loss under bfloat16 autocast
         """
+        self.amp = amp
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.device = device
@@ -164,7 +167,8 @@ class Trainer:
     ) -> torch.Tensor:
         """Move batch to device and delegate the training objective to the model."""
         batch = to_device(batch, self.device)
-        return model.compute_loss(batch, model_kwargs or {})
+        with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.amp):
+            return model.compute_loss(batch, model_kwargs or {})
 
     def train_epoch(
         self,
