@@ -258,19 +258,27 @@ class BlockDiffusionTransformer(nn.Module):
             )
 
         self.block_size = block_size
-        self.vocab_size = vocab_size
         self.d_model = d_model
         self.max_seq_len = max_seq_len
         self.pad_token_id = pad_token_id
-        self.mask_token_id = vocab_size - 1 if mask_token_id is None else mask_token_id
         self.noise_beta = noise_beta
         self.noise_omega = noise_omega
         self.noise_schedule_kind = noise_schedule_kind
 
-        if not 0 <= self.mask_token_id < vocab_size:
-            raise ValueError("mask_token_id must be in [0, vocab_size)")
+        # [MASK] is a category of the V-way categorical. Append it past the
+        # tokenizer vocab unless the caller already reserved an id for it.
+        if mask_token_id is None:
+            self.mask_token_id = vocab_size
+            self.vocab_size = vocab_size + 1
+        else:
+            if not 0 <= mask_token_id < vocab_size:
+                raise ValueError("mask_token_id must be in [0, vocab_size)")
+            self.mask_token_id = mask_token_id
+            self.vocab_size = vocab_size
+        if self.pad_token_id == self.mask_token_id:
+            raise ValueError("pad_token_id and mask_token_id must differ")
 
-        self.tok_emb = nn.Embedding(vocab_size, d_model, padding_idx=pad_token_id)
+        self.tok_emb = nn.Embedding(self.vocab_size, d_model, padding_idx=pad_token_id)
         self.pos_emb = RotaryPositionEncoding(d_model // nhead, max_seq_len)
         self.drop = nn.Dropout(dropout)
 
@@ -284,9 +292,10 @@ class BlockDiffusionTransformer(nn.Module):
         )
         self.encoder = TransformerEncoder(encoder_layer, num_layers=num_layers)
         self.ln_f = nn.LayerNorm(d_model)
-        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
-        self.lm_head.weight = self.tok_emb.weight
+        # Separate from tok_emb: same width, so [MASK] is a logit, but not tied.
+        self.lm_head = nn.Linear(d_model, self.vocab_size, bias=False)
         nn.init.normal_(self.tok_emb.weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
         with torch.no_grad():
             self.tok_emb.weight[self.pad_token_id].zero_()
 

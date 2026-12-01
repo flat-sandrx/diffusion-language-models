@@ -22,7 +22,7 @@ from .set_diffusion import (
 
 class SetDLM(nn.Module):
     def __init__(self, vocab_size: int, d: int = 256, h: int = 4,
-                 n_layers: int = 4, max_pos: int = 1024, dropout: float = 0.0):
+                 n_layers: int = 4, max_pos: int = 1024, dropout: float = 0.1):
         super().__init__()
         self.vocab_size = vocab_size
         self.max_pos = max_pos
@@ -36,12 +36,13 @@ class SetDLM(nn.Module):
             dropout=dropout,
             activation="gelu",
             norm_first=True,
-            bias=False,
         )
         self.encoder = TransformerEncoder(layer, num_layers=n_layers)
         # final norm before the head
         self.norm = nn.LayerNorm(d)
         self.head = nn.Linear(d, vocab_size, bias=False)
+        nn.init.normal_(self.emb.weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.head.weight, mean=0.0, std=0.02)
 
     def forward(self, inputs, position_ids, mask):
         # inputs: (B, T) ids, position_ids: (B, T), mask: (T, T) bool
