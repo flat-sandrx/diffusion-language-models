@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -75,20 +76,29 @@ class Trainer:
         scheduler: LRScheduler | None,
         device: torch.device,
         max_grad_norm: float | None = None,
+        autocast_dtype: torch.dtype | None = None,
     ):
         """
         :param optimizer: optimizer used for parameter updates
         :param scheduler: optional LR scheduler stepped once per batch
         :param device: device used for training and validation
         :param max_grad_norm: if set, clip the gradient norm to this value before each step
+        :param autocast_dtype: if set, run the forward under autocast in this dtype
+            (weights stay fp32). Use torch.bfloat16 for bf16 mixed precision.
         """
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.device = device
         self.max_grad_norm = max_grad_norm
+        self.autocast_dtype = autocast_dtype
         self.epoch = 0
         self.best_val_loss = float("inf")
         self.history: list[dict[str, float | int]] = []
+
+    def _autocast(self):
+        if self.autocast_dtype is None:
+            return nullcontext()
+        return torch.autocast(device_type=self.device.type, dtype=self.autocast_dtype)
 
     def __call__(
         self,
@@ -120,8 +130,6 @@ class Trainer:
             self.epoch = epoch + 1
             t0 = time.perf_counter()
             train_loss = self.train_epoch(model, train_data, model_kwargs)
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
             val_loss = self.validate(model, val_data, model_kwargs)
             epoch_time_sec = time.perf_counter() - t0
 
@@ -164,7 +172,8 @@ class Trainer:
     ) -> torch.Tensor:
         """Move batch to device and delegate the training objective to the model."""
         batch = to_device(batch, self.device)
-        return model.compute_loss(batch, model_kwargs or {})
+        with self._autocast():
+            return model.compute_loss(batch, model_kwargs or {})
 
     def train_epoch(
         self,
@@ -175,7 +184,8 @@ class Trainer:
         """Run a single training epoch; return mean batch loss."""
         model.train()
         model_kwargs = model_kwargs or {}
-        epoch_loss = 0.0
+        total_loss = torch.zeros((), device=self.device)
+        n_batches = 0
 
         for batch in (p_bar := tqdm(data, f"Train epoch {self.epoch} | last loss NaN")):
             self.optimizer.zero_grad(set_to_none=True)
@@ -188,10 +198,14 @@ class Trainer:
             if self.scheduler is not None:
                 self.scheduler.step()
 
-            epoch_loss += loss.item()
-            p_bar.set_description(f"Train epoch {self.epoch} | last loss {loss.item():.4f}")
+            total_loss += loss.detach()
+            n_batches += 1
+            if n_batches % 20 == 0:
+                p_bar.set_description(
+                    f"Train epoch {self.epoch} | last loss {loss.item():.4f}"
+                )
 
-        return epoch_loss / max(len(data), 1)
+        return (total_loss / max(n_batches, 1)).item()
 
     @torch.no_grad()
     def validate(
@@ -203,11 +217,14 @@ class Trainer:
         """Validate on data; return mean loss."""
         model.eval()
         model_kwargs = model_kwargs or {}
-        total_loss = 0.0
+        total_loss = torch.zeros((), device=self.device)
+        n_batches = 0
 
         for batch in (p_bar := tqdm(data, "Validation | last loss NaN")):
             loss = self.compute_loss(model, batch, model_kwargs)
-            total_loss += loss.item()
-            p_bar.set_description(f"Validation | last loss {loss.item():.4f}")
+            total_loss += loss.detach()
+            n_batches += 1
+            if n_batches % 20 == 0:
+                p_bar.set_description(f"Validation | last loss {loss.item():.4f}")
 
-        return total_loss / max(len(data), 1)
+        return (total_loss / max(n_batches, 1)).item()

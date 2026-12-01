@@ -286,6 +286,9 @@ class BlockDiffusionTransformer(nn.Module):
         self.ln_f = nn.LayerNorm(d_model)
         self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
         self.lm_head.weight = self.tok_emb.weight
+        nn.init.normal_(self.tok_emb.weight, mean=0.0, std=0.02)
+        with torch.no_grad():
+            self.tok_emb.weight[self.pad_token_id].zero_()
 
     def _check_seq_len(self, seq_len: int) -> None:
         if seq_len > self.max_seq_len:

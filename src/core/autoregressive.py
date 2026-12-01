@@ -46,7 +46,7 @@ class ARTransformer(nn.Module):
         max_seq_len: int = 512,
         dropout: float = 0.1,
         activation: str | Callable[[torch.Tensor], torch.Tensor] = "gelu",
-        norm_first: bool = False,
+        norm_first: bool = True,
         pad_token_id: int = 0,
         loss_fn: nn.Module | None = None,
     ):
@@ -73,6 +73,9 @@ class ARTransformer(nn.Module):
         self.ln_f = nn.LayerNorm(d_model)
         self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
         self.lm_head.weight = self.tok_emb.weight
+        nn.init.normal_(self.tok_emb.weight, mean=0.0, std=0.02)
+        with torch.no_grad():
+            self.tok_emb.weight[self.pad_token_id].zero_()
 
         # True = attend (SDPA convention)
         self.register_buffer(
