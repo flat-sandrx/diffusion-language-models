@@ -1,6 +1,6 @@
 import torch.nn as nn
 import torch.nn.functional as F
-from core.rope import apply_rope
+from core.rope import apply_rotary
 
 class Attention(nn.Module):
     def __init__(self, d: int, h: int):
@@ -19,9 +19,16 @@ class Attention(nn.Module):
         # and values for all heads in one go. We then reshape and permute the result to get separate tensors
         # for q, k, and v at the same time
         q, k, v = self.qkv(x).view(B, T, 3, self.h, D // self.h).permute(2, 0, 3, 1, 4)
-        # Apply the positional encoding to the queries and keys using the precomputed cos and sin values.
-        q = apply_rope(q, cos, sin, pos)             
-        k = apply_rope(k, cos, sin, pos)
+        # Gather angles once and rotate Q and K in the activation dtype.
+        if pos.dim() == 1:
+            pos = pos.unsqueeze(0)
+        cos = cos[pos]
+        sin = sin[pos]
+        if cos.dtype != q.dtype:
+            cos = cos.to(dtype=q.dtype)
+            sin = sin.to(dtype=q.dtype)
+        q = apply_rotary(q, cos, sin)
+        k = apply_rotary(k, cos, sin)
         # (B, h, T, hd)
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)   
         # glue the heads back together

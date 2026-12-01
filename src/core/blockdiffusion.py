@@ -10,11 +10,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .pe import RotaryPositionEncoding
 from .transformer import (
     TransformerEncoder,
     TransformerEncoderLayer,
     attention_mask_key_padding,
-    SinusoidalPositionEncoding,
 )
 
 ClippedScheduleKind = Literal["uniform", "continuous"]
@@ -271,7 +271,7 @@ class BlockDiffusionTransformer(nn.Module):
             raise ValueError("mask_token_id must be in [0, vocab_size)")
 
         self.tok_emb = nn.Embedding(vocab_size, d_model, padding_idx=pad_token_id)
-        self.pos_emb = SinusoidalPositionEncoding(d_model, max_len=max_seq_len)
+        self.pos_emb = RotaryPositionEncoding(d_model // nhead, max_seq_len)
         self.drop = nn.Dropout(dropout)
 
         encoder_layer = TransformerEncoderLayer(
@@ -299,7 +299,7 @@ class BlockDiffusionTransformer(nn.Module):
             )
 
     def _embed(self, token_ids: torch.Tensor, start: int = 0) -> torch.Tensor:
-        """Token + absolute position embeddings with dropout."""
+        """Token + position embeddings with dropout."""
         return self.drop(self.pos_emb(self.tok_emb(token_ids), start=start))
 
     def _embed_pair(
@@ -386,10 +386,13 @@ class BlockDiffusionTransformer(nn.Module):
             full_padding = torch.cat([padding_mask, padding_mask], dim=1)
             attn = attention_mask_key_padding(attn, full_padding)
 
+        idx = torch.arange(seq_len, device=input_ids.device)
         h = self.encoder(
             self._embed_pair(noisy_ids, input_ids),
             attn_mask=attn,
             use_cache=False,
+            qk_encoder=self.pos_emb.encode_qk,
+            pos=torch.cat((idx, idx)),
         )
         logits = self.lm_head(self.ln_f(h[:, :seq_len]))
 
@@ -475,6 +478,7 @@ class BlockDiffusionTransformer(nn.Module):
             attn_mask=None,
             use_cache=False,
             past_kv=past_kv,
+            qk_encoder=self.pos_emb.encode_qk,
         )
         return self.lm_head(self.ln_f(h))
 
@@ -484,6 +488,7 @@ class BlockDiffusionTransformer(nn.Module):
             self._embed(clean_block, start=start),
             attn_mask=None,
             use_cache=True,
+            qk_encoder=self.pos_emb.encode_qk,
         )
 
     def _absorbing_reverse_step(

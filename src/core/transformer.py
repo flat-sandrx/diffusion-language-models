@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-from .rope import apply_rope
 
 
 def attention_mask_key_padding(
@@ -25,63 +24,6 @@ def attention_mask_key_padding(
         attn_mask & padding_mask[:, None, None, :], typically (B, 1, L, S).
     """
     return attn_mask & padding_mask.bool()[:, None, None, :]
-
-
-class SinusoidalPositionEncoding(nn.Module):
-    """Absolute sinusoidal position encodings
-
-    PE(pos, 2i)   = sin(pos / 10000^(2i/d_model))
-    PE(pos, 2i+1) = cos(pos / 10000^(2i/d_model))
-
-    The table is a non-persistent buffer.
-    """
-
-    def __init__(
-        self,
-        d_model: int,
-        max_len: int = 512,
-        *,
-        device=None,
-        dtype=None,
-    ):
-        """
-        Args:
-            d_model: embedding dimension (must be even so sin/cos pair evenly).
-            max_len: number of positions to precompute.
-            device: optional device for the PE buffer.
-            dtype: optional dtype for the PE buffer.
-        """
-        super().__init__()
-        assert d_model % 2 == 0, f"d_model must be even, got {d_model}"
-        if dtype is None:
-            dtype = torch.float32
-        pe = torch.zeros(max_len, d_model, device=device, dtype=dtype)
-        pos = torch.arange(max_len, device=device, dtype=dtype).unsqueeze(1)
-        embedding_index = torch.arange(0, d_model, 2, device=device, dtype=dtype)
-        denom = 10000.0 ** (embedding_index / d_model)
-        pe[:, 0::2] = torch.sin(pos / denom)
-        pe[:, 1::2] = torch.cos(pos / denom)
-        self.register_buffer("pe", pe, persistent=False)
-        self.max_len = max_len
-        self.d_model = d_model
-
-    def forward(self, x: torch.Tensor, start: int = 0) -> torch.Tensor:
-        """Add position encodings to token embeddings.
-
-        Args:
-            x: (batch, seq_len, d_model) token embeddings.
-            start: absolute position of the first token (for cached decode).
-
-        Returns:
-            (batch, seq_len, d_model) embeddings + PE.
-        """
-        seq_len = x.shape[1]
-        end = start + seq_len
-        if end > self.max_len:
-            raise ValueError(
-                f"position end {end} exceeds max_len {self.max_len}"
-            )
-        return x + self.pe[start:end]
 
 
 class KVCache:
@@ -219,7 +161,8 @@ class TransformerAttention(nn.Module):
         attn_mask: torch.Tensor | None = None,
         use_cache: bool = False,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
-        rope: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        qk_encoder: Callable | None = None,
+        pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -234,8 +177,11 @@ class TransformerAttention(nn.Module):
             past_kv: optional explicit (k, v) prefix to prepend (e.g.
                 cache.k[:, :, :start]). Mutually exclusive with use_cache;
                 does not write.
-            rope: optional (cos, sin, pos) rotary embedding applied to q and k_new,
-                with pos of shape (batch_size, seq_len) (q_len == kv_len)
+            qk_encoder: optional (q, k, *, start, pos) -> (q, k) | None
+                applied to newly projected Q/K (e.g. pos_emb.encode_qk).
+                A None return leaves Q/K unchanged.
+            pos: optional position ids for qk_encoder; when omitted, start is
+                inferred from past_kv / cache length / 0.
         Returns:
             (batch_size, q_len, d_model) attended embeddings
         """
@@ -254,9 +200,16 @@ class TransformerAttention(nn.Module):
         if use_cache and past_kv is not None:
             raise ValueError("use_cache and past_kv are mutually exclusive")
 
-        if rope is not None:
-            q = apply_rope(q, *rope)
-            k_new = apply_rope(k_new, *rope)
+        if qk_encoder is not None:
+            if past_kv is not None:
+                start = past_kv[0].shape[2]
+            elif use_cache and self.cache is not None:
+                start = self.cache.length
+            else:
+                start = 0
+            encoded = qk_encoder(q, k_new, start=start, pos=pos)
+            if encoded is not None:
+                q, k_new = encoded
 
         if use_cache:
             if self.cache is None:
@@ -326,7 +279,10 @@ class TransformerEncoderLayer(nn.Module):
         """
         super().__init__()
         if isinstance(activation, str):
-            activation = {"gelu": nn.GELU, "relu": nn.ReLU}[activation]()
+            activation = {
+                "gelu": lambda: nn.GELU(approximate="tanh"),
+                "relu": nn.ReLU,
+            }[activation]()
 
         self.self_attn = TransformerAttention(
             d_model, nhead, dropout, bias=bias, device=device, dtype=dtype
@@ -353,7 +309,8 @@ class TransformerEncoderLayer(nn.Module):
         attn_mask: torch.Tensor | None = None,
         use_cache: bool = False,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
-        rope: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        qk_encoder: Callable | None = None,
+        pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -361,7 +318,8 @@ class TransformerEncoderLayer(nn.Module):
             attn_mask: optional mask for self-attention (True = attend).
             use_cache: forwarded to self-attention KV cache.
             past_kv: optional explicit K/V prefix (see TransformerAttention).
-            rope: optional (cos, sin, pos) forwarded to self-attention.
+            qk_encoder: optional Q/K transform forwarded to self-attention.
+            pos: optional position ids for qk_encoder.
 
         Returns:
             (batch_size, seq_len, d_model) layer output.
@@ -373,7 +331,8 @@ class TransformerEncoderLayer(nn.Module):
                 attn_mask,
                 use_cache=use_cache,
                 past_kv=past_kv,
-                rope=rope,
+                qk_encoder=qk_encoder,
+                pos=pos,
             )
             x = x + self._ff_block(self.norm2(x))
         else:
@@ -384,7 +343,8 @@ class TransformerEncoderLayer(nn.Module):
                     attn_mask,
                     use_cache=use_cache,
                     past_kv=past_kv,
-                    rope=rope,
+                    qk_encoder=qk_encoder,
+                    pos=pos,
                 )
             )
             x = self.norm2(x + self._ff_block(x))
@@ -396,7 +356,8 @@ class TransformerEncoderLayer(nn.Module):
         attn_mask: torch.Tensor | None,
         use_cache: bool = False,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
-        rope: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        qk_encoder: Callable | None = None,
+        pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Self-attention sublayer with residual dropout."""
         return self.dropout1(
@@ -407,7 +368,8 @@ class TransformerEncoderLayer(nn.Module):
                 attn_mask=attn_mask,
                 use_cache=use_cache,
                 past_kv=past_kv,
-                rope=rope,
+                qk_encoder=qk_encoder,
+                pos=pos,
             )
         )
 
@@ -468,7 +430,8 @@ class TransformerEncoder(nn.Module):
         attn_mask: torch.Tensor | None = None,
         use_cache: bool = False,
         past_kv: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
-        rope: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        qk_encoder: Callable | None = None,
+        pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -478,8 +441,9 @@ class TransformerEncoder(nn.Module):
                 If False, ignore module caches (plain attention unless past_kv).
             past_kv: optional per-layer (k, v) prefixes to prepend without
                 writing (e.g. cache.k[:, :, :start] views).
-            rope: optional (cos, sin, pos) rotary embedding shared across layers.
-            rope: optional (cos, sin, pos) rotary embedding shared across layers.
+            qk_encoder: optional Q/K transform shared across layers
+                (e.g. pos_emb.encode_qk; None for absolute PE).
+            pos: optional position ids for qk_encoder.
 
         Returns:
             (batch_size, seq_len, d_model) encoder output.
@@ -492,6 +456,7 @@ class TransformerEncoder(nn.Module):
                 attn_mask=attn_mask,
                 use_cache=use_cache,
                 past_kv=layer_past,
-                rope=rope,
+                qk_encoder=qk_encoder,
+                pos=pos,
             )
         return output

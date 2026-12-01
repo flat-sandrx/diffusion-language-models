@@ -6,11 +6,10 @@ from collections.abc import Mapping
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from core.autoregressive import sample_logits
-from core.rope import rope_cache
+from core.pe import RotaryPositionEncoding
 from core.transformer import TransformerEncoder, TransformerEncoderLayer
 
 from .set_diffusion import (
@@ -29,6 +28,7 @@ class SetDLM(nn.Module):
         self.max_pos = max_pos
         # +1 for [MASK]
         self.emb = nn.Embedding(vocab_size + 1, d)
+        self.pos_emb = RotaryPositionEncoding(d // h, max_pos)
         layer = TransformerEncoderLayer(
             d_model=d,
             nhead=h,
@@ -43,15 +43,16 @@ class SetDLM(nn.Module):
         self.norm = nn.LayerNorm(d)
         self.head = nn.Linear(d, vocab_size, bias=False)
 
-        cos, sin = rope_cache(d // h, max_pos)
-        self.register_buffer("cos", cos, persistent=False)
-        self.register_buffer("sin", sin, persistent=False)
-
     def forward(self, inputs, position_ids, mask):
         # inputs: (B, T) ids, position_ids: (B, T), mask: (T, T) bool
         # (B, T, D)
         # positions are those of the original sequence, not of the (permuted) input
-        x = self.encoder(self.emb(inputs), attn_mask=mask, rope=(self.cos, self.sin, position_ids))
+        x = self.encoder(
+            self.pos_emb(self.emb(inputs)),
+            attn_mask=mask,
+            qk_encoder=self.pos_emb.encode_qk,
+            pos=position_ids,
+        )
         # (B, T, vocab_size)
         return self.head(self.norm(x))
 
@@ -100,6 +101,7 @@ class SetDLM(nn.Module):
 
     def _generate_cached(self, input_ids, max_new_tokens, temperature, top_k, callback=None):
         L, B, dev = self.max_pos, input_ids.size(0), input_ids.device
+        encode_qk = self.pos_emb.encode_qk
         cached_start = 0
         for _ in range(max_new_tokens):
             start = max(0, input_ids.size(1) - (L - 1))
@@ -114,15 +116,22 @@ class SetDLM(nn.Module):
                 n = t - c
                 mask = torch.cat((torch.ones(n, c, dtype=torch.bool, device=dev),
                                   torch.tril(torch.ones(n, n, dtype=torch.bool, device=dev))), dim=1)
-                pos = torch.arange(c, t, device=dev).expand(B, n)
-                self.encoder(self.emb(window[:, c:]), attn_mask=mask, use_cache=True,
-                             rope=(self.cos, self.sin, pos))
+                self.encoder(
+                    self.pos_emb(self.emb(window[:, c:])),
+                    attn_mask=mask,
+                    use_cache=True,
+                    qk_encoder=encode_qk,
+                )
 
             # query at position t: sees the cached content and itself
             q = torch.full((B, 1), self.vocab_size, dtype=torch.long, device=dev)
-            pos = torch.full((B, 1), t, dtype=torch.long, device=dev)
             past = [layer.self_attn.cache.view() for layer in self.encoder.layers]
-            x = self.encoder(self.emb(q), use_cache=False, past_kv=past, rope=(self.cos, self.sin, pos))
+            x = self.encoder(
+                self.pos_emb(self.emb(q)),
+                use_cache=False,
+                past_kv=past,
+                qk_encoder=encode_qk,
+            )
             logits = self.head(self.norm(x))[:, 0]
             input_ids = torch.cat((input_ids, sample_logits(logits, temperature, top_k)), dim=1)
             if callback is not None:

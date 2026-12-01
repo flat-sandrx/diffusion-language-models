@@ -25,6 +25,13 @@ def to_device(batch: Mapping[str, torch.Tensor], device: torch.device) -> dict[s
     return {key: value.to(device) for key, value in batch.items()}
 
 
+def _batch_token_count(batch: Mapping[str, torch.Tensor]) -> int:
+    """Count non-pad tokens in a batch (via attention_mask when present)."""
+    if "attention_mask" in batch:
+        return int(batch["attention_mask"].sum().item())
+    return int(batch["input_ids"].numel())
+
+
 def pad_collate(
     tokenizer: PreTrainedTokenizerBase,
     pad_to_multiple_of: int | None = None,
@@ -77,6 +84,8 @@ class Trainer:
         device: torch.device,
         max_grad_norm: float | None = None,
         autocast_dtype: torch.dtype | None = None,
+        patience: int | None = 5,
+        min_delta: float = 1e-3,
     ):
         """
         :param optimizer: optimizer used for parameter updates
@@ -85,12 +94,21 @@ class Trainer:
         :param max_grad_norm: if set, clip the gradient norm to this value before each step
         :param autocast_dtype: if set, run the forward under autocast in this dtype
             (weights stay fp32). Use torch.bfloat16 for bf16 mixed precision.
+        :param patience: stop after this many epochs without a val-loss improvement;
+            ``None`` disables early stopping
+        :param min_delta: minimum decrease in val loss to count as an improvement
         """
+        if patience is not None and patience < 1:
+            raise ValueError(f"patience must be >= 1 or None, got {patience}")
+        if min_delta < 0:
+            raise ValueError(f"min_delta must be >= 0, got {min_delta}")
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.device = device
         self.max_grad_norm = max_grad_norm
         self.autocast_dtype = autocast_dtype
+        self.patience = patience
+        self.min_delta = min_delta
         self.epoch = 0
         self.best_val_loss = float("inf")
         self.history: list[dict[str, float | int]] = []
@@ -124,32 +142,65 @@ class Trainer:
         """
         self.best_val_loss = float("inf")
         self.history = []
+        epochs_without_improvement = 0
+        num_params = sum(p.numel() for p in model.parameters())
+        cum_train_tokens = 0
+        cum_train_flops = 0
+        cum_time_sec = 0.0
+        on_cuda = self.device.type == "cuda" and torch.cuda.is_available()
 
         model.to(self.device)
         for epoch in range(epochs):
             self.epoch = epoch + 1
+            if on_cuda:
+                torch.cuda.reset_peak_memory_stats(self.device)
             t0 = time.perf_counter()
-            train_loss = self.train_epoch(model, train_data, model_kwargs)
+            train_loss, train_tokens = self.train_epoch(
+                model, train_data, model_kwargs
+            )
             val_loss = self.validate(model, val_data, model_kwargs)
             epoch_time_sec = time.perf_counter() - t0
 
-            if val_loss < self.best_val_loss:
+            # 6ND: Chinchilla fwd+bwd proxy (not cycle-accurate for dual-stream BD).
+            train_flops = 6 * num_params * train_tokens
+            tokens_per_sec = (
+                train_tokens / epoch_time_sec if epoch_time_sec > 0 else 0.0
+            )
+            cum_train_tokens += train_tokens
+            cum_train_flops += train_flops
+            cum_time_sec += epoch_time_sec
+            peak_mem_bytes = (
+                torch.cuda.max_memory_allocated(self.device) if on_cuda else None
+            )
+
+            if val_loss < self.best_val_loss - self.min_delta:
                 self.best_val_loss = val_loss
+                epochs_without_improvement = 0
                 if model_save is not None:
                     model_save(model)
+            else:
+                epochs_without_improvement += 1
 
             train_ppl = model.perplexity_from_loss(train_loss)
             val_ppl = model.perplexity_from_loss(val_loss)
-            self.history.append(
-                {
-                    "epoch": self.epoch,
-                    "train_loss": train_loss,
-                    "train_perplexity": train_ppl,
-                    "val_loss": val_loss,
-                    "val_perplexity": val_ppl,
-                    "epoch_time_sec": epoch_time_sec,
-                }
-            )
+            entry: dict[str, float | int] = {
+                "epoch": self.epoch,
+                "train_loss": train_loss,
+                "train_perplexity": train_ppl,
+                "val_loss": val_loss,
+                "val_perplexity": val_ppl,
+                "epoch_time_sec": epoch_time_sec,
+                "num_params": num_params,
+                "train_tokens": train_tokens,
+                "train_flops": train_flops,
+                "tokens_per_sec": tokens_per_sec,
+                "cum_train_tokens": cum_train_tokens,
+                "cum_train_flops": cum_train_flops,
+                "cum_time_sec": cum_time_sec,
+            }
+            if peak_mem_bytes is not None:
+                entry["peak_mem_bytes"] = peak_mem_bytes
+            self.history.append(entry)
             if metrics_path is not None:
                 path = Path(metrics_path)
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -161,6 +212,26 @@ class Trainer:
             logging.info("\tval loss\t%s", val_loss)
             logging.info("\tval perplexity\t%s", val_ppl)
             logging.info("\tepoch time (s)\t%s", epoch_time_sec)
+            logging.info("\tnum params\t%s", num_params)
+            logging.info("\ttrain tokens\t%s", train_tokens)
+            logging.info("\ttrain flops (6ND)\t%s", train_flops)
+            logging.info("\ttokens/sec\t%s", tokens_per_sec)
+            logging.info("\tcum train tokens\t%s", cum_train_tokens)
+            logging.info("\tcum train flops\t%s", cum_train_flops)
+            logging.info("\tcum time (s)\t%s", cum_time_sec)
+            if peak_mem_bytes is not None:
+                logging.info("\tpeak mem (bytes)\t%s", peak_mem_bytes)
+
+            if (
+                self.patience is not None
+                and epochs_without_improvement >= self.patience
+            ):
+                logging.info(
+                    "early stopping after epoch %s (no val improvement for %s epochs)",
+                    self.epoch,
+                    self.patience,
+                )
+                break
 
         return self.best_val_loss
 
@@ -180,14 +251,16 @@ class Trainer:
         model: torch.nn.Module,
         data: DataLoader,
         model_kwargs: dict[str, Any] | None = None,
-    ) -> float:
-        """Run a single training epoch; return mean batch loss."""
+    ) -> tuple[float, int]:
+        """Run a single training epoch; return (mean batch loss, non-pad token count)."""
         model.train()
         model_kwargs = model_kwargs or {}
         total_loss = torch.zeros((), device=self.device)
         n_batches = 0
+        train_tokens = 0
 
         for batch in (p_bar := tqdm(data, f"Train epoch {self.epoch} | last loss NaN")):
+            train_tokens += _batch_token_count(batch)
             self.optimizer.zero_grad(set_to_none=True)
 
             loss = self.compute_loss(model, batch, model_kwargs)
@@ -205,7 +278,7 @@ class Trainer:
                     f"Train epoch {self.epoch} | last loss {loss.item():.4f}"
                 )
 
-        return (total_loss / max(n_batches, 1)).item()
+        return (total_loss / max(n_batches, 1)).item(), train_tokens
 
     @torch.no_grad()
     def validate(
