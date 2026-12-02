@@ -18,19 +18,25 @@ from .transformer import (
 )
 
 
+def logits_to_probs(
+    logits: torch.Tensor, temperature: float = 1.0, top_k: int | None = None
+) -> torch.Tensor:
+    """Softmax over the last dim. temperature 0 is a one-hot argmax; top_k keeps the k largest logits."""
+    if temperature == 0:
+        return F.one_hot(logits.argmax(dim=-1), logits.size(-1)).to(dtype=logits.dtype)
+    step_logits = logits / temperature
+    if top_k is not None:
+        k = min(top_k, step_logits.size(-1))
+        threshold = torch.topk(step_logits, k, dim=-1).values[..., -1, None]
+        step_logits = step_logits.masked_fill(step_logits < threshold, float("-inf"))
+    return F.softmax(step_logits, dim=-1)
+
+
 def sample_logits(
     logits: torch.Tensor, temperature: float = 1.0, top_k: int | None = None
 ) -> torch.Tensor:
     """Sample one token id per row of (batch_size, vocab_size) logits; returns (batch_size, 1)."""
-    if temperature == 0:
-        return logits.argmax(dim=-1, keepdim=True)
-    step_logits = logits / temperature
-    if top_k is not None:
-        values, _ = torch.topk(step_logits, min(top_k, step_logits.size(-1)))
-        step_logits = step_logits.clone()
-        step_logits[step_logits < values[:, [-1]]] = float("-inf")
-    probs = F.softmax(step_logits, dim=-1)
-    return torch.multinomial(probs, num_samples=1)
+    return torch.multinomial(logits_to_probs(logits, temperature, top_k), num_samples=1)
 
 
 class ARTransformer(nn.Module):
@@ -39,6 +45,7 @@ class ARTransformer(nn.Module):
     def __init__(
         self,
         vocab_size: int,
+        pad_token_id: int,
         d_model: int = 256,
         nhead: int = 4,
         num_layers: int = 4,
@@ -47,10 +54,11 @@ class ARTransformer(nn.Module):
         dropout: float = 0.1,
         activation: str | Callable[[torch.Tensor], torch.Tensor] = "gelu",
         norm_first: bool = True,
-        pad_token_id: int = 0,
         loss_fn: nn.Module | None = None,
     ):
         super().__init__()
+        if not 0 <= pad_token_id < vocab_size:
+            raise ValueError(f"pad_token_id must be in [0, vocab_size), got {pad_token_id}")
         self.vocab_size = vocab_size
         self.d_model = d_model
         self.max_seq_len = max_seq_len
