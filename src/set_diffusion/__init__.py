@@ -12,7 +12,7 @@ from torch.utils.data import DataLoader, Dataset
 from core.training import ModelSaver, Trainer
 from set_diffusion.set_diffusion import get_wk
 from set_diffusion.set_dlm import SetDLM
-from set_diffusion.tokenizer import (
+from core.tokenizer import (
     DEFAULT_HF_NAME,
     DEFAULT_HUFFMAN_VOCAB,
     TOKENIZER_KINDS,
@@ -65,7 +65,7 @@ def train(path: str = "tinyshakespear.txt", L: int = 64, w: float | None = None,
     text = open(path).read()
     initialize_tokenizer({"type": tokenizer, "name": hf_name, "vocab": huffman_vocab}, text)
     # read the globals AFTER initialization
-    _, _, vocab_size, mask_id = get_tokenizer()
+    _, _, vocab_size, mask_id, pad_id = get_tokenizer()
     data = encode_text(text)
 
     # w and k not given explicitly come from get_wk(L, S, Nov)
@@ -79,13 +79,23 @@ def train(path: str = "tinyshakespear.txt", L: int = 64, w: float | None = None,
     val = DataLoader(WindowDataset(data[split:], L, 20 * B), batch_size=B)
 
     device = torch.device("cuda" if cuda_supported() else "cpu")
-    model = SetDLM(vocab_size, d=d, h=h, n_layers=n_layers, max_pos=L)
+    model = SetDLM(
+        vocab_size,
+        pad_token_id=pad_id,
+        mask_token_id=mask_id,
+        d=d,
+        h=h,
+        n_layers=n_layers,
+        max_pos=L,
+        norm_first=True,
+    )
 
     # everything needed to rebuild the model; the weights of the best val epoch go in model.pt
     ckpt = Path(checkpoint_dir)
     ckpt.mkdir(parents=True, exist_ok=True)
     (ckpt / "config.json").write_text(
         json.dumps({"vocab_size": vocab_size, "d": d, "h": h, "n_layers": n_layers, "max_pos": L,
+                    "pad_token_id": pad_id, "mask_token_id": mask_id, "norm_first": True,
                     "tokenizer": tokenizer_config(),
                     # mean letters per token on the training text, for the prompt display
                     "avg_token_len": len(text) / len(data)})
@@ -168,8 +178,17 @@ def prompt(argv: list[str] | None = None) -> None:
         S = config.get("S") or 4
         default_window = config.get("nov") or 2 * S
         avg_token_len = 4.0  # GPT-2 tokens are about 4 letters on English text
-        config = {"vocab_size": config["vocab_size"], "d": config["d_model"], "h": config["heads"],
-                  "n_layers": config["layers"], "max_pos": config["seq_len"], "dropout": config["dropout"]}
+        config = {
+            "vocab_size": config["vocab_size"],
+            "d": config["d_model"],
+            "h": config["heads"],
+            "n_layers": config["layers"],
+            "max_pos": config["seq_len"],
+            "dropout": config["dropout"],
+            "pad_token_id": config["pad_token_id"],
+            "mask_token_id": config["mask_token_id"],
+            "norm_first": config.get("norm_first", True),
+        }
     else:
         # checkpoints saved before the choice existed have no entry: they used letters
         load_tokenizer(str(ckpt / "tokenizer.pt"), config.pop("tokenizer", None))

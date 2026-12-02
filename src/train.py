@@ -18,8 +18,11 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 from transformers import get_cosine_schedule_with_warmup
 
+from transformers import AutoTokenizer
+
 from core.autoregressive import ARTransformer
 from core.blockdiffusion import BlockDiffusionTransformer
+from core.tokenizer import ensure_special_tokens
 from core.training import ModelSaver, Trainer
 from set_diffusion.set_diffusion import get_wk
 from set_diffusion.set_dlm import SetDLM
@@ -41,23 +44,32 @@ class WindowDataset(Dataset):
         return {"input_ids": torch.from_numpy(self.data[s:s + self.L].astype(np.int64))}
 
 
-def build_model(a: argparse.Namespace, vocab: int):
+def load_tokenizer(name: str = "gpt2"):
+    """HF tokenizer with pad/mask guaranteed in-vocab (see ensure_special_tokens)."""
+    return ensure_special_tokens(AutoTokenizer.from_pretrained(name))
+
+
+def build_model(a: argparse.Namespace, tokenizer):
+    """Build AR / block / set with vocab_size = len(tokenizer) after ensure_special_tokens."""
+    vocab = len(tokenizer)
+    pad_id, mask_id = tokenizer.pad_token_id, tokenizer.mask_token_id
     ff = 4 * a.d_model
     if a.model == "ar":
-        # one extra id used as (never occurring) pad so EOS stays a real target
-        model = ARTransformer(vocab + 1, d_model=a.d_model, nhead=a.heads, num_layers=a.layers,
+        model = ARTransformer(vocab, d_model=a.d_model, nhead=a.heads, num_layers=a.layers,
                               dim_feedforward=ff, max_seq_len=a.seq_len, dropout=a.dropout,
-                              norm_first=True, pad_token_id=vocab)
+                              norm_first=True, pad_token_id=pad_id)
         return model, {}
     if a.model == "block":
-        model = BlockDiffusionTransformer(a.block_size, vocab + 2, d_model=a.d_model, nhead=a.heads,
+        model = BlockDiffusionTransformer(a.block_size, vocab, d_model=a.d_model, nhead=a.heads,
                                           num_layers=a.layers, dim_feedforward=ff, max_seq_len=a.seq_len,
-                                          dropout=a.dropout, norm_first=True, pad_token_id=vocab,
-                                          mask_token_id=vocab + 1)
+                                          dropout=a.dropout, norm_first=True, pad_token_id=pad_id,
+                                          mask_token_id=mask_id)
         return model, {}
     w, k = get_wk(a.seq_len, a.S, a.nov if a.nov is not None else 2 * a.S)
-    model = SetDLM(vocab, d=a.d_model, h=a.heads, n_layers=a.layers, max_pos=a.seq_len, dropout=a.dropout)
-    return model, {"w": w, "k": k, "mask_id": vocab}  # SetDLM reserves id `vocab` as [MASK]
+    model = SetDLM(vocab, pad_token_id=pad_id, mask_token_id=mask_id,
+                   d=a.d_model, h=a.heads, n_layers=a.layers, max_pos=a.seq_len, dropout=a.dropout,
+                   norm_first=True)
+    return model, {"w": w, "k": k, "mask_id": mask_id}
 
 
 def init_embeddings(model: torch.nn.Module) -> None:
@@ -102,7 +114,8 @@ def main(argv: list[str] | None = None) -> None:
 
     data = Path(a.data)
     meta = json.loads((data / "meta.json").read_text())
-    vocab = meta["vocab_size"]
+    tok = load_tokenizer(meta.get("tokenizer", "gpt2"))
+    vocab = len(tok)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     steps = a.epochs * a.steps_per_epoch
@@ -111,7 +124,7 @@ def main(argv: list[str] | None = None) -> None:
     val = DataLoader(WindowDataset(data / "val.bin", a.seq_len, a.val_batches * a.batch_size, True),
                      batch_size=a.batch_size, num_workers=a.workers)
 
-    model, kwargs = build_model(a, vocab)
+    model, kwargs = build_model(a, tok)
     init_embeddings(model)
     n_params = sum(p.numel() for p in model.parameters())
     logging.info("model=%s params=%.2fM device=%s steps=%d tokens/step=%d total tokens=%.1fM",
@@ -120,7 +133,15 @@ def main(argv: list[str] | None = None) -> None:
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "config.json").write_text(json.dumps({**vars(a), **kwargs, "vocab_size": vocab, "params": n_params}, indent=2))
+    (out / "config.json").write_text(json.dumps({
+        **vars(a), **kwargs,
+        "tokenizer": meta.get("tokenizer", "gpt2"),
+        "vocab_size": vocab,
+        "pad_token_id": tok.pad_token_id,
+        "mask_token_id": tok.mask_token_id,
+        "norm_first": True,
+        "params": n_params,
+    }, indent=2))
 
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, betas=(0.9, 0.95), weight_decay=a.weight_decay)
     sched = get_cosine_schedule_with_warmup(opt, max(1, int(a.warmup * steps)), steps)

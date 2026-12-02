@@ -17,6 +17,8 @@ import numpy as np
 from datasets import load_dataset
 from transformers import AutoTokenizer
 
+from core.tokenizer import ensure_special_tokens
+
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -25,7 +27,7 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
     a = ap.parse_args()
 
-    tok = AutoTokenizer.from_pretrained(a.tokenizer)
+    tok = ensure_special_tokens(AutoTokenizer.from_pretrained(a.tokenizer))
     eos = tok.eos_token_id
     vocab = len(tok)
     assert vocab < 2**16, "uint16 storage needs vocab < 65536"
@@ -39,7 +41,13 @@ def main() -> None:
         ids = [x + [eos] for x in ids]
         return {"ids": ids, "n": [len(x) for x in ids]}
 
-    meta = {"tokenizer": a.tokenizer, "vocab_size": vocab, "eos_id": eos}
+    meta = {
+        "tokenizer": a.tokenizer,
+        "vocab_size": vocab,
+        "eos_id": eos,
+        "pad_token_id": tok.pad_token_id,
+        "mask_token_id": tok.mask_token_id,
+    }
     for split, name in (("train", "train"), ("validation", "val")):
         enc = ds[split].map(encode, batched=True, num_proc=a.workers, remove_columns=ds[split].column_names)
         total = int(sum(enc["n"]))

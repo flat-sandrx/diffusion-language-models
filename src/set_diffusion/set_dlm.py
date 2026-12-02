@@ -23,28 +23,48 @@ from .set_diffusion import (
 
 
 class SetDLM(nn.Module):
-    def __init__(self, vocab_size: int, d: int = 256, h: int = 4,
-                 n_layers: int = 4, max_pos: int = 1024, dropout: float = 0.0):
+    def __init__(
+        self,
+        vocab_size: int,
+        pad_token_id: int,
+        mask_token_id: int,
+        d: int = 256,
+        h: int = 4,
+        n_layers: int = 4,
+        max_pos: int = 1024,
+        dropout: float = 0.1,
+        norm_first: bool = True,
+    ):
         super().__init__()
+        if not 0 <= pad_token_id < vocab_size:
+            raise ValueError(f"pad_token_id must be in [0, vocab_size), got {pad_token_id}")
+        if not 0 <= mask_token_id < vocab_size:
+            raise ValueError(f"mask_token_id must be in [0, vocab_size), got {mask_token_id}")
+        if pad_token_id == mask_token_id:
+            raise ValueError("pad_token_id and mask_token_id must differ")
+
         self.vocab_size = vocab_size
+        self.pad_token_id = pad_token_id
+        self.mask_token_id = mask_token_id
         self.max_pos = max_pos
-        # +1 for [MASK]
-        self.emb = nn.Embedding(vocab_size + 1, d)
+        self.emb = nn.Embedding(vocab_size, d, padding_idx=pad_token_id)
+        self.pos_emb = RotaryPositionEncoding(d // h, max_pos)
         layer = TransformerEncoderLayer(
             d_model=d,
             nhead=h,
             dim_feedforward=4 * d,
             dropout=dropout,
             activation="gelu",
-            norm_first=True,
-            bias=False,
+            norm_first=norm_first,
         )
         self.encoder = TransformerEncoder(layer, num_layers=n_layers)
         # final norm before the head
         self.norm = nn.LayerNorm(d)
         self.head = nn.Linear(d, vocab_size, bias=False)
-
-        self.pos_emb = RotaryPositionEncoding(d // h, max_pos)
+        nn.init.normal_(self.emb.weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.head.weight, mean=0.0, std=0.02)
+        with torch.no_grad():
+            self.emb.weight[self.pad_token_id].zero_()
 
     def forward(self, inputs, position_ids, mask):
         # inputs: (B, T) ids, position_ids: (B, T), mask: (T, T) bool
@@ -116,14 +136,15 @@ class SetDLM(nn.Module):
             content = [p for p in order if p >= base]
             C, Q = len(content), len(queried)
 
-            inputs = torch.tensor([revealed[p] for p in content] + [self.vocab_size] * Q, device=dev)[None]
+            inputs = torch.tensor([revealed[p] for p in content] + [self.mask_token_id] * Q, device=dev)[None]
             pos = torch.tensor([p - base for p in content + queried], device=dev)[None]
             mask = torch.zeros(C + Q, C + Q, dtype=torch.bool, device=dev)
             mask[:C, :C] = torch.tril(torch.ones(C, C, dtype=torch.bool, device=dev))
             mask[C:, :C] = True
             mask[C:, C:] = torch.eye(Q, dtype=torch.bool, device=dev)
 
-            logits = self(inputs, pos, mask)[0, C:]  # (Q, vocab)
+            logits = self(inputs, pos, mask)[0, C:].clone()  # (Q, vocab)
+            logits[..., self.mask_token_id] = float("-inf")
             sampled = sample_logits(logits, temperature, top_k)  # (Q, 1)
             conf = F.softmax(logits, dim=-1).gather(-1, sampled)[:, 0]
             for i in conf.topk(min(parallel, Q, end - len(revealed))).indices.tolist():
@@ -184,12 +205,13 @@ class SetDLM(nn.Module):
                              qk_encoder=self.pos_emb.encode_qk, pos=pos)
 
             # query at position t: sees the cached content and itself
-            q = torch.full((B, 1), self.vocab_size, dtype=torch.long, device=dev)
+            q = torch.full((B, 1), self.mask_token_id, dtype=torch.long, device=dev)
             pos = torch.full((B, 1), t, dtype=torch.long, device=dev)
             past = [layer.self_attn.cache.view() for layer in self.encoder.layers]
             x = self.encoder(self.emb(q), use_cache=False, past_kv=past,
                             qk_encoder=self.pos_emb.encode_qk, pos=pos)
-            logits = self.head(self.norm(x))[:, 0]
+            logits = self.head(self.norm(x))[:, 0].clone()
+            logits[..., self.mask_token_id] = float("-inf")
             input_ids = torch.cat((input_ids, sample_logits(logits, temperature, top_k)), dim=1)
             if callback is not None:
                 callback(input_ids)

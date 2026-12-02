@@ -10,9 +10,8 @@ import json
 from pathlib import Path
 
 import torch
-from transformers import AutoTokenizer
 
-from train import build_model, init_embeddings
+from train import build_model, load_tokenizer
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -30,13 +29,12 @@ def main(argv: list[str] | None = None) -> None:
 
     ckpt = Path(a.checkpoint or f"checkpoints/{a.model}")
     cfg = json.loads((ckpt / "config.json").read_text())
-    vocab = cfg["vocab_size"]
-    tok = AutoTokenizer.from_pretrained("gpt2")
+    tok = load_tokenizer(cfg.get("tokenizer", "gpt2"))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if a.seed is not None:
         torch.manual_seed(a.seed)
 
-    model, _ = build_model(argparse.Namespace(**{**cfg, "model": a.model}), vocab)
+    model, _ = build_model(argparse.Namespace(**{**cfg, "model": a.model}), tok)
     model.load_state_dict(torch.load(ckpt / "model.pt", map_location=device, weights_only=True))
     model.to(device).eval()
 
@@ -50,7 +48,6 @@ def main(argv: list[str] | None = None) -> None:
         out = model.generate(ids, **kwargs)
 
     for row in out.cpu():
-        row = row[row < vocab]  # drop pad / mask ids that are not GPT-2 tokens
         print(tok.decode(row, skip_special_tokens=True))
         print("-" * 40)
 
