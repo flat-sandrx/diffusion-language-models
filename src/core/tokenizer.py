@@ -22,6 +22,20 @@ def ensure_special_tokens(tokenizer: Any) -> Any:
     return tokenizer
 
 
+def tokenize_with_eos(tokenizer: Any, batch: dict[str, Any], seq_len: int) -> dict[str, Any]:
+    """Truncate each document to ``seq_len - 1`` and append EOS (pad elsewhere)."""
+    out = tokenizer(
+        batch["text"],
+        truncation=True,
+        max_length=seq_len - 1,
+        padding=False,
+    )
+    eos = tokenizer.eos_token_id
+    out["input_ids"] = [ids + [eos] for ids in out["input_ids"]]
+    out["attention_mask"] = [m + [1] for m in out["attention_mask"]]
+    return out
+
+
 _tokens_to_ids = {}
 _ids_to_tokens = {}
 vocab_size = 0
