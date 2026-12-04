@@ -7,6 +7,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -32,24 +33,30 @@ def _batch_token_count(batch: Mapping[str, torch.Tensor]) -> int:
     return int(batch["input_ids"].numel())
 
 
-def pad_collate(
-    tokenizer: PreTrainedTokenizerBase,
-    pad_to_multiple_of: int | None = None,
-) -> Callable[[list[Mapping[str, Any]]], dict[str, torch.Tensor]]:
-    """Build a DataLoader collate_fn that pads input_ids via tokenizer.pad.
+@dataclass
+class PadCollate:
+    """DataLoader collate_fn that pads input_ids via tokenizer.pad.
 
-    :param tokenizer: tokenizer used for padding (and optional attention_mask)
-    :param pad_to_multiple_of: if set, pad length up to the next multiple of this value
+    A top-level callable, not a closure: Python 3.14 starts DataLoader workers
+    with the ``forkserver`` method, which pickles every worker argument.
     """
 
-    def collate(batch: list[Mapping[str, Any]]) -> dict[str, torch.Tensor]:
-        return tokenizer.pad(
-            {"input_ids": [example["input_ids"] for example in batch]},
-            return_tensors="pt",
-            pad_to_multiple_of=pad_to_multiple_of,
-        )
+    tokenizer: PreTrainedTokenizerBase
+    pad_to_multiple_of: int | None = None
+    max_length: int | None = None
 
-    return collate
+    def __call__(self, batch: list[Mapping[str, Any]]) -> dict[str, torch.Tensor]:
+        kwargs: dict[str, Any] = {
+            "return_tensors": "pt",
+            "pad_to_multiple_of": self.pad_to_multiple_of,
+        }
+        if self.max_length is not None:
+            kwargs["padding"] = "max_length"
+            kwargs["max_length"] = self.max_length
+        return self.tokenizer.pad(
+            {"input_ids": [example["input_ids"] for example in batch]},
+            **kwargs,
+        )
 
 
 class ModelSaver:
