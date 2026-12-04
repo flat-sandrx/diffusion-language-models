@@ -459,13 +459,30 @@ class BlockDiffusionTransformer(nn.Module):
         self,
         noisy_block: torch.Tensor,
         start: int,
+        rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Denoise one block using cached clean KV for earlier blocks."""
+        """Denoise one block using cached clean KV for earlier blocks.
+
+        rows: optional 1-D long index into the cached batch. noisy_block must
+        already be that subset. Ignored when start == 0 (there is no prefix).
+        """
         if start == 0:
             past_kv = None
         else:
+            if rows is None:
+                k_rows = slice(None)
+            else:
+                if rows.ndim != 1 or noisy_block.shape[0] != rows.shape[0]:
+                    raise ValueError(
+                        "rows must be a 1-D index with one entry per noisy_block row, "
+                        f"got rows {tuple(rows.shape)} and batch {noisy_block.shape[0]}"
+                    )
+                k_rows = rows
             past_kv = [
-                (layer.self_attn.cache.k[:, :, :start], layer.self_attn.cache.v[:, :, :start])
+                (
+                    layer.self_attn.cache.k[k_rows, :, :start],
+                    layer.self_attn.cache.v[k_rows, :, :start],
+                )
                 for layer in self.encoder.layers
             ]
         h = self.encoder(
@@ -520,6 +537,22 @@ class BlockDiffusionTransformer(nn.Module):
         x_s = torch.multinomial(flat.clamp_min(0.0), num_samples=1).view_as(x_t)
         return torch.where(x_t != self.mask_token_id, x_t, x_s)
 
+    def _block_probs(
+        self,
+        x: torch.Tensor,
+        start: int,
+        temperature: float,
+        top_k: int | None,
+        rows: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """p(x0 | x) for a block, optionally on a batch-row subset."""
+        block = x if rows is None else x[rows]
+        return self._probs_from_logits(
+            self._predict_block_logits(block, start, rows=rows),
+            temperature=temperature,
+            top_k=top_k,
+        )
+
     def _sample_block(
         self,
         batch_size: int,
@@ -529,7 +562,12 @@ class BlockDiffusionTransformer(nn.Module):
         top_k: int | None,
         device: torch.device,
     ) -> torch.Tensor:
-        """Reverse-denoise one block from all-[MASK] (Alg. 2 Sample)."""
+        """Reverse-denoise one block from all-[MASK] (Alg. 2).
+
+        The denoiser has no time input and unmasked tokens stay fixed, so
+        p(x0 | x) is cached until that row changes and still contains [MASK]
+        (MDLM / Ou et al. efficient ancestral sampling).
+        """
         x = torch.full(
             (batch_size, self.block_size),
             self.mask_token_id,
@@ -538,25 +576,23 @@ class BlockDiffusionTransformer(nn.Module):
         )
 
         alphas = torch.linspace(0.0, 1.0, num_steps + 1, device=device)
+        p_x0 = self._block_probs(x, start, temperature, top_k)
 
         for i in range(num_steps):
             if not (x == self.mask_token_id).any():
                 break
             alpha_t = float(alphas[i].item())
             alpha_s = float(alphas[i + 1].item())
-            p_x0 = self._probs_from_logits(
-                self._predict_block_logits(x, start),
-                temperature=temperature,
-                top_k=top_k,
-            )
-            x = self._absorbing_reverse_step(x, p_x0, alpha_t, alpha_s)
+            x_next = self._absorbing_reverse_step(x, p_x0, alpha_t, alpha_s)
+            changed = (x_next != x).any(dim=-1)
+            x = x_next
+            need = changed & (x == self.mask_token_id).any(dim=-1)
+            if need.any():
+                idx = need.nonzero(as_tuple=True)[0]
+                p_x0 = p_x0.clone()
+                p_x0[idx] = self._block_probs(x, start, temperature, top_k, rows=idx)
 
         if (x == self.mask_token_id).any():
-            p_x0 = self._probs_from_logits(
-                self._predict_block_logits(x, start),
-                temperature=temperature,
-                top_k=top_k,
-            )
             flat = p_x0.reshape(-1, self.vocab_size)
             x0 = torch.multinomial(flat.clamp_min(0.0), num_samples=1).view_as(x)
             x = torch.where(x == self.mask_token_id, x0, x)
