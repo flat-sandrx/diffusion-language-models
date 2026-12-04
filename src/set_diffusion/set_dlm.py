@@ -12,7 +12,11 @@ from torch import nn
 
 from core.autoregressive import sample_logits
 from core.pe import RotaryPositionEncoding
-from core.transformer import TransformerEncoder, TransformerEncoderLayer
+from core.transformer import (
+    TransformerEncoder,
+    TransformerEncoderLayer,
+    attention_mask_key_padding,
+)
 
 from .set_diffusion import (
     attention_mask_builder,
@@ -67,8 +71,8 @@ class SetDLM(nn.Module):
             self.emb.weight[self.pad_token_id].zero_()
 
     def forward(self, inputs, position_ids, mask):
-        # inputs: (B, T) ids, position_ids: (B, T), mask: (T, T) bool
-        # (B, T, D)
+        # inputs: (B, T) ids, position_ids: (B, T)
+        # mask: (T, T) or (B, 1, T, T) bool (True = attend)
         # positions are those of the original sequence, not of the (permuted) input
         x = self.encoder(self.emb(inputs), attn_mask=mask, qk_encoder=self.pos_emb.encode_qk, pos=position_ids)
         # (B, T, vocab_size)
@@ -82,11 +86,22 @@ class SetDLM(nn.Module):
         """Set diffusion objective on batch["input_ids"]; needs w, k and mask_id in model_kwargs."""
         w, k, mask_id = (model_kwargs or {})["w"], model_kwargs["k"], model_kwargs["mask_id"]
         x = batch["input_ids"]
-        order = order_sampler(*x.shape, w, k).to(x.device)
+        B, L = x.shape
+        padding_mask = batch.get("attention_mask")
+        if padding_mask is None:
+            padding_mask = torch.ones(B, L, dtype=torch.bool, device=x.device)
+        else:
+            padding_mask = padding_mask.bool().to(x.device)
+
+        order = order_sampler(B, L, w, k).to(x.device)
         inputs, targets, pos = input_builder(x, order, mask_id)
-        L = x.size(1)
-        mask = attention_mask_builder(L).to(x.device)
-        return set_diffusion_loss(self(inputs, pos, mask), targets)
+        # (B, L) non-pad flags in reveal order used for loss and key padding
+        valid = padding_mask.gather(1, order)
+        attn = attention_mask_builder(L).to(x.device)
+        # content and query halves share the same underlying positions
+        key_valid = torch.cat((valid, valid), dim=1)
+        attn = attention_mask_key_padding(attn, key_valid)
+        return set_diffusion_loss(self(inputs, pos, attn), targets, token_mask=valid)
 
     def perplexity_from_loss(self, loss: float) -> float:
         """exp of the mean masked-position NLL."""

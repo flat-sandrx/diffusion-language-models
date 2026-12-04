@@ -48,12 +48,20 @@ def attention_mask_builder(L: int) -> torch.Tensor:
     down_right = torch.diag(torch.ones(L), diagonal=0)
     return torch.cat((torch.cat((up_left, up_right), dim=1), torch.cat((down_left, down_right), dim=1)), dim=0).to(torch.bool)
 
-def set_diffusion_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+def set_diffusion_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    token_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """CE on mask-query logits; if token_mask is set, average over valid (non-pad) positions only."""
     L = targets.size(1)
     # (B, L, V): mask-query outputs
-    q = logits[:, L:]                                       
-    # (B*L, V), (B*L,)
-    return F.cross_entropy(q.reshape(-1, q.size(-1)),targets.reshape(-1))
+    q = logits[:, L:]
+    if token_mask is None:
+        return F.cross_entropy(q.reshape(-1, q.size(-1)), targets.reshape(-1))
+    loss = F.cross_entropy(q.reshape(-1, q.size(-1)), targets.reshape(-1), reduction="none")
+    m = token_mask.reshape(-1).to(dtype=loss.dtype)
+    return (loss * m).sum() / m.sum().clamp_min(1.0)
 
 
 
