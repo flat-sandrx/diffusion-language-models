@@ -1,8 +1,8 @@
 #!/bin/bash
 # Train one model on BUT-LCC (streamed) as a PBS job. Submit from the repo root:
-#   qsub -v MODEL=ar    scripts/pbs_train_cz.sh
-#   qsub -v MODEL=block scripts/pbs_train_cz.sh
-#   qsub -v MODEL=set   scripts/pbs_train_cz.sh
+#   qsub -v MODEL=ar,HF_TOKEN="$HF_TOKEN"    scripts/pbs_train_cz.sh
+#   qsub -v MODEL=block,HF_TOKEN="$HF_TOKEN" scripts/pbs_train_cz.sh
+#   qsub -v MODEL=set,HF_TOKEN="$HF_TOKEN"   scripts/pbs_train_cz.sh
 # Extra train.py flags can go in EXTRA, e.g. -v MODEL=ar,EXTRA="--epochs 5".
 #PBS -N dlm_train_cz
 #PBS -q gpu
@@ -12,6 +12,10 @@
 
 set -eo pipefail
 : "${MODEL:?set MODEL=ar|block|set (qsub -v MODEL=...)}"
+# load_dataset and the tokenizer read this from the environment
+HF_TOKEN="${HF_TOKEN:-${HUGGING_FACE_HUB_TOKEN:-}}"
+: "${HF_TOKEN:?set HF_TOKEN (qsub -v MODEL=...,HF_TOKEN=\$HF_TOKEN)}"
+export HF_TOKEN
 REPO=${PBS_O_WORKDIR}
 RESULTS=${REPO}/checkpoints/cz-${MODEL}
 
