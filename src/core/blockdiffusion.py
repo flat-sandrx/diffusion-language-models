@@ -249,6 +249,7 @@ class BlockDiffusionTransformer(nn.Module):
         noise_beta: float = 0.3,
         noise_omega: float = 0.8,
         noise_schedule_kind: ClippedScheduleKind = "uniform",
+        weight_tying: bool = False,
     ):
         super().__init__()
 
@@ -273,6 +274,7 @@ class BlockDiffusionTransformer(nn.Module):
         self.noise_beta = noise_beta
         self.noise_omega = noise_omega
         self.noise_schedule_kind = noise_schedule_kind
+        self.weight_tying = weight_tying
 
         self.tok_emb = nn.Embedding(self.vocab_size, d_model, padding_idx=pad_token_id)
         self.pos_emb = RotaryPositionEncoding(d_model // nhead, max_seq_len)
@@ -288,10 +290,13 @@ class BlockDiffusionTransformer(nn.Module):
         )
         self.encoder = TransformerEncoder(encoder_layer, num_layers=num_layers)
         self.ln_f = nn.LayerNorm(d_model)
-        # Same width as tok_emb (includes [MASK] logit); not weight-tied. SUBS zeros mask at sample time.
         self.lm_head = nn.Linear(d_model, self.vocab_size, bias=False)
+        # One matrix, registered on both modules. parameters() yields it once.
+        if weight_tying:
+            self.lm_head.weight = self.tok_emb.weight
         nn.init.normal_(self.tok_emb.weight, mean=0.0, std=0.02)
-        nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
+        if not weight_tying:
+            nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
         with torch.no_grad():
             self.tok_emb.weight[self.pad_token_id].zero_()
 
@@ -425,6 +430,8 @@ class BlockDiffusionTransformer(nn.Module):
             **(model_kwargs or {}),
         )
 
+        # SUBS: [MASK] is not a clean token, so the tied mask row gets no loss gradient.
+        logits = self._suppress_mask_logit(logits)
         log_probs = F.log_softmax(logits, dim=-1)
         token_log_p = log_probs.gather(-1, input_ids.unsqueeze(-1)).squeeze(-1)
         # weight * log p is >= 0 in expectation (alpha' < 0, log p <= 0)
@@ -444,6 +451,13 @@ class BlockDiffusionTransformer(nn.Module):
         """Pad-aware NELBO PPL: exp(sum L_NELBO / sum L_j)."""
         return math.exp(loss)
 
+    def _suppress_mask_logit(self, logits: torch.Tensor) -> torch.Tensor:
+        """SUBS: set the [MASK] logit to -inf. Out of place, so autograd keeps the other rows."""
+        return logits.masked_fill(
+            torch.arange(logits.size(-1), device=logits.device) == self.mask_token_id,
+            float("-inf"),
+        )
+
     def _probs_from_logits(
         self,
         logits: torch.Tensor,
@@ -451,9 +465,7 @@ class BlockDiffusionTransformer(nn.Module):
         top_k: int | None = None,
     ) -> torch.Tensor:
         """SUBS: zero mask probability; categorical over clean tokens only."""
-        logits = logits.clone()
-        logits[..., self.mask_token_id] = float("-inf")
-        return logits_to_probs(logits, temperature, top_k)
+        return logits_to_probs(self._suppress_mask_logit(logits), temperature, top_k)
 
     def _predict_block_logits(
         self,

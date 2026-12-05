@@ -38,6 +38,7 @@ class SetDLM(nn.Module):
         max_pos: int = 1024,
         dropout: float = 0.1,
         norm_first: bool = True,
+        weight_tying: bool = False,
     ):
         super().__init__()
         if not 0 <= pad_token_id < vocab_size:
@@ -51,6 +52,7 @@ class SetDLM(nn.Module):
         self.pad_token_id = pad_token_id
         self.mask_token_id = mask_token_id
         self.max_pos = max_pos
+        self.weight_tying = weight_tying
         self.emb = nn.Embedding(vocab_size, d, padding_idx=pad_token_id)
         self.pos_emb = RotaryPositionEncoding(d // h, max_pos)
         layer = TransformerEncoderLayer(
@@ -65,8 +67,12 @@ class SetDLM(nn.Module):
         # final norm before the head
         self.norm = nn.LayerNorm(d)
         self.head = nn.Linear(d, vocab_size, bias=False)
+        # One matrix, registered on both modules. parameters() yields it once.
+        if weight_tying:
+            self.head.weight = self.emb.weight
         nn.init.normal_(self.emb.weight, mean=0.0, std=0.02)
-        nn.init.normal_(self.head.weight, mean=0.0, std=0.02)
+        if not weight_tying:
+            nn.init.normal_(self.head.weight, mean=0.0, std=0.02)
         with torch.no_grad():
             self.emb.weight[self.pad_token_id].zero_()
 
@@ -77,6 +83,13 @@ class SetDLM(nn.Module):
         x = self.encoder(self.emb(inputs), attn_mask=mask, qk_encoder=self.pos_emb.encode_qk, pos=position_ids)
         # (B, T, vocab_size)
         return self.head(self.norm(x))
+
+    def _suppress_mask_logit(self, logits: torch.Tensor) -> torch.Tensor:
+        """Set the [MASK] logit to -inf. Out of place, so autograd keeps the other rows."""
+        return logits.masked_fill(
+            torch.arange(logits.size(-1), device=logits.device) == self.mask_token_id,
+            float("-inf"),
+        )
 
     def compute_loss(
         self,
@@ -101,7 +114,9 @@ class SetDLM(nn.Module):
         # content and query halves share the same underlying positions
         key_valid = torch.cat((valid, valid), dim=1)
         attn = attention_mask_key_padding(attn, key_valid)
-        return set_diffusion_loss(self(inputs, pos, attn), targets, token_mask=valid)
+        # [MASK] is the query token, not a target, so it gets no loss gradient.
+        logits = self._suppress_mask_logit(self(inputs, pos, attn))
+        return set_diffusion_loss(logits, targets, token_mask=valid)
 
     def perplexity_from_loss(self, loss: float) -> float:
         """exp of the mean masked-position NLL."""
@@ -158,8 +173,7 @@ class SetDLM(nn.Module):
             mask[C:, :C] = True
             mask[C:, C:] = torch.eye(Q, dtype=torch.bool, device=dev)
 
-            logits = self(inputs, pos, mask)[0, C:].clone()  # (Q, vocab)
-            logits[..., self.mask_token_id] = float("-inf")
+            logits = self._suppress_mask_logit(self(inputs, pos, mask)[0, C:])  # (Q, vocab)
             sampled = sample_logits(logits, temperature, top_k)  # (Q, 1)
             conf = F.softmax(logits, dim=-1).gather(-1, sampled)[:, 0]
             for i in conf.topk(min(parallel, Q, end - len(revealed))).indices.tolist():
@@ -225,8 +239,7 @@ class SetDLM(nn.Module):
             past = [layer.self_attn.cache.view() for layer in self.encoder.layers]
             x = self.encoder(self.emb(q), use_cache=False, past_kv=past,
                             qk_encoder=self.pos_emb.encode_qk, pos=pos)
-            logits = self.head(self.norm(x))[:, 0].clone()
-            logits[..., self.mask_token_id] = float("-inf")
+            logits = self._suppress_mask_logit(self.head(self.norm(x))[:, 0])
             input_ids = torch.cat((input_ids, sample_logits(logits, temperature, top_k)), dim=1)
             if callback is not None:
                 callback(input_ids)

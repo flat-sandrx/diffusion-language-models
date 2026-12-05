@@ -96,6 +96,7 @@ def train(path: str = "tinyshakespear.txt", L: int = 64, w: float | None = None,
     (ckpt / "config.json").write_text(
         json.dumps({"vocab_size": vocab_size, "d": d, "h": h, "n_layers": n_layers, "max_pos": L,
                     "pad_token_id": pad_id, "mask_token_id": mask_id, "norm_first": True,
+                    "weight_tying": model.weight_tying,
                     "tokenizer": tokenizer_config(),
                     # mean letters per token on the training text, for the prompt display
                     "avg_token_len": len(text) / len(data)})
@@ -188,11 +189,14 @@ def prompt(argv: list[str] | None = None) -> None:
             "pad_token_id": config["pad_token_id"],
             "mask_token_id": config["mask_token_id"],
             "norm_first": config.get("norm_first", True),
+            "weight_tying": config.get("weight_tying", False),
         }
     else:
         # checkpoints saved before the choice existed have no entry: they used letters
         load_tokenizer(str(ckpt / "tokenizer.pt"), config.pop("tokenizer", None))
         avg_token_len = config.pop("avg_token_len", 1.0)
+        # separate matrices, same as the train.py checkpoints above
+        config.setdefault("weight_tying", False)
         S, default_window = 4, 8
     window = args.window or default_window
     parallel = args.parallel or S

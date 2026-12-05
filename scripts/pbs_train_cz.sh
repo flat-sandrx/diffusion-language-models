@@ -31,7 +31,7 @@ nvidia-smi -L || true
 uv run --frozen python src/train.py --model "${MODEL}" \
     --stream-dataset --dataset BUT-FIT/BUT-LCC --val-split test --workers 0 \
     --out "${RESULTS}" \
-    --amp --batch-size 32 --lr 3e-4 --epochs 100 \
-    --seq-len 512 --d-model 512 --heads 8 --layers 8 \
+    --amp --batch-size 64 --lr 3e-4 --epochs 100 \
+    --seq-len 512 --d-model 512 --heads 8 --layers 8 --weight-tying \
     --tokenizer "BUT-FIT/Czech-GPT-2-XL-133k" --steps-per-epoch 1000 --val-batches 100 ${EXTRA:-} \
     2>&1 | tee "${RESULTS}/train.log"

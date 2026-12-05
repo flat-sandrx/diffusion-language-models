@@ -55,6 +55,7 @@ class ARTransformer(nn.Module):
         activation: str | Callable[[torch.Tensor], torch.Tensor] = "gelu",
         norm_first: bool = True,
         loss_fn: nn.Module | None = None,
+        weight_tying: bool = False,
     ):
         super().__init__()
         if not 0 <= pad_token_id < vocab_size:
@@ -63,6 +64,7 @@ class ARTransformer(nn.Module):
         self.d_model = d_model
         self.max_seq_len = max_seq_len
         self.pad_token_id = pad_token_id
+        self.weight_tying = weight_tying
         self.loss_fn = loss_fn or nn.CrossEntropyLoss(ignore_index=pad_token_id)
 
         self.tok_emb = nn.Embedding(vocab_size, d_model, padding_idx=pad_token_id)
@@ -80,8 +82,12 @@ class ARTransformer(nn.Module):
         self.encoder = TransformerEncoder(encoder_layer, num_layers=num_layers)
         self.ln_f = nn.LayerNorm(d_model)
         self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+        # One matrix, registered on both modules. parameters() yields it once.
+        if weight_tying:
+            self.lm_head.weight = self.tok_emb.weight
         nn.init.normal_(self.tok_emb.weight, mean=0.0, std=0.02)
-        nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
+        if not weight_tying:
+            nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
         with torch.no_grad():
             self.tok_emb.weight[self.pad_token_id].zero_()
 

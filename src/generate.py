@@ -29,6 +29,8 @@ def main(argv: list[str] | None = None) -> None:
 
     ckpt = Path(a.checkpoint or f"checkpoints/{a.model}")
     cfg = json.loads((ckpt / "config.json").read_text())
+    # Checkpoints saved before weight tying have separate embedding and head matrices.
+    cfg.setdefault("weight_tying", False)
     tok = load_tokenizer(cfg.get("tokenizer", "gpt2"))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if a.seed is not None:

@@ -126,18 +126,18 @@ def build_model(a: argparse.Namespace, tokenizer):
     if a.model == "ar":
         model = ARTransformer(vocab, d_model=a.d_model, nhead=a.heads, num_layers=a.layers,
                               dim_feedforward=ff, max_seq_len=a.seq_len, dropout=a.dropout,
-                              norm_first=True, pad_token_id=pad_id)
+                              norm_first=True, pad_token_id=pad_id, weight_tying=a.weight_tying)
         return model, {}
     if a.model == "block":
         model = BlockDiffusionTransformer(a.block_size, vocab, d_model=a.d_model, nhead=a.heads,
                                           num_layers=a.layers, dim_feedforward=ff, max_seq_len=a.seq_len,
                                           dropout=a.dropout, norm_first=True, pad_token_id=pad_id,
-                                          mask_token_id=mask_id)
+                                          mask_token_id=mask_id, weight_tying=a.weight_tying)
         return model, {}
     w, k = get_wk(a.seq_len, a.S, a.nov if a.nov is not None else 2 * a.S)
     model = SetDLM(vocab, pad_token_id=pad_id, mask_token_id=mask_id,
                    d=a.d_model, h=a.heads, n_layers=a.layers, max_pos=a.seq_len, dropout=a.dropout,
-                   norm_first=True)
+                   norm_first=True, weight_tying=a.weight_tying)
     return model, {"w": w, "k": k, "mask_id": mask_id}
 
 
@@ -168,6 +168,12 @@ def build_window_loaders(a: argparse.Namespace, data: Path) -> tuple[DataLoader,
     return train, val
 
 
+# Heading marker per context column, in document order. Symbols rather than
+# English names, so the same skeleton works in any language. A missing column
+# is omitted; the marker still says which role the line has.
+CONTEXT_COLUMNS = (("title", "#"), ("part", "##"))
+
+
 def load_local_dataset(path: Path):
     """A directory already on disk: save_to_disk layout, or a folder load_dataset can read."""
     if (path / "dataset_dict.json").is_file() or (path / "dataset_info.json").is_file():
@@ -175,6 +181,36 @@ def load_local_dataset(path: Path):
         return load_from_disk(str(path))
     logging.info("loading dataset from %s", path)
     return load_dataset(str(path))
+
+
+def text_columns(column_names: list[str] | None) -> list[str]:
+    """`text`, plus `title` and `part` when the dataset has them."""
+    names = column_names or []
+    return ["text", *[name for name, _ in CONTEXT_COLUMNS if name in names]]
+
+
+def prepend_context(batch: dict[str, Any]) -> dict[str, list[str]]:
+    """Put context values above the text as markdown headings.
+
+    ``title`` is a ``#`` line and ``part`` is a ``##`` line. Empty values are
+    skipped, and each value is collapsed to one line. A blank line separates
+    the heading block from the body, so the boundary stays put when a column
+    is missing. No column names are written.
+    """
+    texts = []
+    for i, text in enumerate(batch["text"]):
+        lines = []
+        for col, marker in CONTEXT_COLUMNS:
+            if col not in batch:
+                continue
+            value = batch[col][i]
+            if not value:
+                continue
+            line = " ".join(str(value).split())
+            if line:
+                lines.append(f"{marker} {line}")
+        texts.append("\n".join(lines) + "\n\n" + text if lines else text)
+    return {"text": texts}
 
 
 def build_document_loaders(a: argparse.Namespace, tok) -> tuple[DataLoader, DataLoader, int]:
@@ -196,15 +232,21 @@ def build_document_loaders(a: argparse.Namespace, tok) -> tuple[DataLoader, Data
             dataset.save_to_disk(str(data))
             logging.info("saved dataset to %s", data)
 
-    cols = dataset["train"].column_names
-    remove = [c for c in cols if c != "text"]
+    keep = text_columns(dataset["train"].column_names)
+    remove = [c for c in dataset["train"].column_names if c not in keep]
     if remove:
         dataset = dataset.remove_columns(remove)
+    context = [c for c in keep if c != "text"]
+    if context:
+        logging.info("prepending context columns: %s", ", ".join(context))
+
+    def tokenize(batch):
+        return tokenize_with_eos(tok, prepend_context(batch), a.seq_len)
 
     tokenized = dataset.map(
-        lambda batch: tokenize_with_eos(tok, batch, a.seq_len),
+        tokenize,
         batched=True,
-        remove_columns=["text"],
+        remove_columns=keep,
     )
     tokenized.set_format(type="torch", columns=["input_ids", "attention_mask"])
 
@@ -233,7 +275,10 @@ def build_document_loaders(a: argparse.Namespace, tok) -> tuple[DataLoader, Data
 
 
 def build_stream_loaders(a: argparse.Namespace, tok) -> tuple[DataLoader, DataLoader]:
-    """Stream Hub documents (text column only); epoch size from --steps-per-epoch / --val-batches."""
+    """Stream Hub documents; epoch size from --steps-per-epoch / --val-batches.
+
+    Title and part are prepended to the text when those columns exist.
+    """
     if a.workers != 0:
         logging.warning("streaming forces --workers 0 (got %d)", a.workers)
         a.workers = 0
@@ -241,18 +286,23 @@ def build_stream_loaders(a: argparse.Namespace, tok) -> tuple[DataLoader, DataLo
     collate = make_collate(a, tok)
 
     def tokenize(batch):
-        return tokenize_with_eos(tok, batch, a.seq_len)
+        return tokenize_with_eos(tok, prepend_context(batch), a.seq_len)
+
+    def prepare(ds):
+        keep = text_columns(ds.column_names)
+        context = [c for c in keep if c != "text"]
+        if context:
+            logging.info("prepending context columns: %s", ", ".join(context))
+        return ds.select_columns(keep), keep
 
     def make_train_stream():
-        ds = load_dataset(a.dataset, split="train", streaming=True)
-        ds = ds.select_columns(["text"])
+        ds, keep = prepare(load_dataset(a.dataset, split="train", streaming=True))
         ds = ds.shuffle(seed=a.seed, buffer_size=a.shuffle_buffer)
-        return ds.map(tokenize, batched=True, remove_columns=["text"])
+        return ds.map(tokenize, batched=True, remove_columns=keep)
 
     def make_val_stream():
-        ds = load_dataset(a.dataset, split=a.val_split, streaming=True)
-        ds = ds.select_columns(["text"])
-        return ds.map(tokenize, batched=True, remove_columns=["text"]).take(
+        ds, keep = prepare(load_dataset(a.dataset, split=a.val_split, streaming=True))
+        return ds.map(tokenize, batched=True, remove_columns=keep).take(
             a.val_batches * a.batch_size
         )
 
@@ -283,7 +333,7 @@ def main(argv: list[str] | None = None) -> None:
                     help="Hugging Face dataset id; a local path is used when it exists "
                          "and --stream-dataset is not set")
     ap.add_argument("--stream-dataset", action="store_true",
-                    help="stream from the Hub (text column only; no local cache)")
+                    help="stream from the Hub (text, plus title and part when present; no local cache)")
     ap.add_argument("--val-split", default="validation",
                     help="validation split name")
     ap.add_argument("--tokenizer", default="gpt2")
@@ -305,6 +355,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--heads", type=int, default=4)
     ap.add_argument("--layers", type=int, default=4)
     ap.add_argument("--dropout", type=float, default=0.0)
+    ap.add_argument("--weight-tying", action=argparse.BooleanOptionalAction, default=True,
+                    help="share the token embedding and the output projection (default: on)")
     ap.add_argument("--block-size", type=int, default=4, help="block diffusion block size / pad multiple")
     ap.add_argument("-S", type=float, default=8, help="set diffusion: max tokens predicted in parallel")
     ap.add_argument("--nov", type=float, default=None, help="set diffusion: max lookahead (default 2*S)")
