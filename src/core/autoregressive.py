@@ -10,27 +10,33 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .pe import RotaryPositionEncoding
 from .transformer import (
-    SinusoidalPositionEncoding,
     TransformerEncoder,
     TransformerEncoderLayer,
     attention_mask_key_padding,
 )
 
 
+def logits_to_probs(
+    logits: torch.Tensor, temperature: float = 1.0, top_k: int | None = None
+) -> torch.Tensor:
+    """Softmax over the last dim. temperature 0 is a one-hot argmax; top_k keeps the k largest logits."""
+    if temperature == 0:
+        return F.one_hot(logits.argmax(dim=-1), logits.size(-1)).to(dtype=logits.dtype)
+    step_logits = logits / temperature
+    if top_k is not None:
+        k = min(top_k, step_logits.size(-1))
+        threshold = torch.topk(step_logits, k, dim=-1).values[..., -1, None]
+        step_logits = step_logits.masked_fill(step_logits < threshold, float("-inf"))
+    return F.softmax(step_logits, dim=-1)
+
+
 def sample_logits(
     logits: torch.Tensor, temperature: float = 1.0, top_k: int | None = None
 ) -> torch.Tensor:
     """Sample one token id per row of (batch_size, vocab_size) logits; returns (batch_size, 1)."""
-    if temperature == 0:
-        return logits.argmax(dim=-1, keepdim=True)
-    step_logits = logits / temperature
-    if top_k is not None:
-        values, _ = torch.topk(step_logits, min(top_k, step_logits.size(-1)))
-        step_logits = step_logits.clone()
-        step_logits[step_logits < values[:, [-1]]] = float("-inf")
-    probs = F.softmax(step_logits, dim=-1)
-    return torch.multinomial(probs, num_samples=1)
+    return torch.multinomial(logits_to_probs(logits, temperature, top_k), num_samples=1)
 
 
 class ARTransformer(nn.Module):
@@ -39,6 +45,7 @@ class ARTransformer(nn.Module):
     def __init__(
         self,
         vocab_size: int,
+        pad_token_id: int,
         d_model: int = 256,
         nhead: int = 4,
         num_layers: int = 4,
@@ -47,18 +54,21 @@ class ARTransformer(nn.Module):
         dropout: float = 0.1,
         activation: str | Callable[[torch.Tensor], torch.Tensor] = "gelu",
         norm_first: bool = True,
-        pad_token_id: int = 0,
         loss_fn: nn.Module | None = None,
+        weight_tying: bool = False,
     ):
         super().__init__()
+        if not 0 <= pad_token_id < vocab_size:
+            raise ValueError(f"pad_token_id must be in [0, vocab_size), got {pad_token_id}")
         self.vocab_size = vocab_size
         self.d_model = d_model
         self.max_seq_len = max_seq_len
         self.pad_token_id = pad_token_id
+        self.weight_tying = weight_tying
         self.loss_fn = loss_fn or nn.CrossEntropyLoss(ignore_index=pad_token_id)
 
         self.tok_emb = nn.Embedding(vocab_size, d_model, padding_idx=pad_token_id)
-        self.pos_emb = SinusoidalPositionEncoding(d_model, max_seq_len)
+        self.pos_emb = RotaryPositionEncoding(d_model // nhead, max_seq_len)
         self.drop = nn.Dropout(dropout)
 
         encoder_layer = TransformerEncoderLayer(
@@ -72,8 +82,12 @@ class ARTransformer(nn.Module):
         self.encoder = TransformerEncoder(encoder_layer, num_layers=num_layers)
         self.ln_f = nn.LayerNorm(d_model)
         self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
-        self.lm_head.weight = self.tok_emb.weight
+        # One matrix, registered on both modules. parameters() yields it once.
+        if weight_tying:
+            self.lm_head.weight = self.tok_emb.weight
         nn.init.normal_(self.tok_emb.weight, mean=0.0, std=0.02)
+        if not weight_tying:
+            nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
         with torch.no_grad():
             self.tok_emb.weight[self.pad_token_id].zero_()
 
@@ -85,7 +99,7 @@ class ARTransformer(nn.Module):
         )
 
     def _embed(self, token_ids: torch.Tensor, start: int = 0) -> torch.Tensor:
-        """Token + absolute position embeddings with dropout."""
+        """Token + position embeddings with dropout."""
         return self.drop(self.pos_emb(self.tok_emb(token_ids), start=start))
 
     def forward(
@@ -123,6 +137,7 @@ class ARTransformer(nn.Module):
             self._embed(src, start=past_len),
             attn_mask=attn_mask,
             use_cache=use_cache,
+            qk_encoder=self.pos_emb.encode_qk,
         )
         return self.lm_head(self.ln_f(x))
 

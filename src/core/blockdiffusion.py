@@ -10,11 +10,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .autoregressive import logits_to_probs
+from .pe import RotaryPositionEncoding
 from .transformer import (
     TransformerEncoder,
     TransformerEncoderLayer,
     attention_mask_key_padding,
-    SinusoidalPositionEncoding,
 )
 
 ClippedScheduleKind = Literal["uniform", "continuous"]
@@ -235,6 +236,8 @@ class BlockDiffusionTransformer(nn.Module):
         self,
         block_size: int,
         vocab_size: int,
+        pad_token_id: int,
+        mask_token_id: int,
         d_model: int = 256,
         nhead: int = 4,
         num_layers: int = 4,
@@ -243,11 +246,10 @@ class BlockDiffusionTransformer(nn.Module):
         dropout: float = 0.1,
         activation: str | Callable[[torch.Tensor], torch.Tensor] = "gelu",
         norm_first: bool = True,
-        pad_token_id: int = 0,
-        mask_token_id: int | None = None,
         noise_beta: float = 0.3,
         noise_omega: float = 0.8,
         noise_schedule_kind: ClippedScheduleKind = "uniform",
+        weight_tying: bool = False,
     ):
         super().__init__()
 
@@ -256,22 +258,26 @@ class BlockDiffusionTransformer(nn.Module):
             raise ValueError(
                 f"noise_schedule_kind must be 'uniform' or 'continuous', got {noise_schedule_kind!r}"
             )
+        if not 0 <= pad_token_id < vocab_size:
+            raise ValueError(f"pad_token_id must be in [0, vocab_size), got {pad_token_id}")
+        if not 0 <= mask_token_id < vocab_size:
+            raise ValueError(f"mask_token_id must be in [0, vocab_size), got {mask_token_id}")
+        if pad_token_id == mask_token_id:
+            raise ValueError("pad_token_id and mask_token_id must differ")
 
         self.block_size = block_size
-        self.vocab_size = vocab_size
         self.d_model = d_model
         self.max_seq_len = max_seq_len
+        self.vocab_size = vocab_size
         self.pad_token_id = pad_token_id
-        self.mask_token_id = vocab_size - 1 if mask_token_id is None else mask_token_id
+        self.mask_token_id = mask_token_id
         self.noise_beta = noise_beta
         self.noise_omega = noise_omega
         self.noise_schedule_kind = noise_schedule_kind
+        self.weight_tying = weight_tying
 
-        if not 0 <= self.mask_token_id < vocab_size:
-            raise ValueError("mask_token_id must be in [0, vocab_size)")
-
-        self.tok_emb = nn.Embedding(vocab_size, d_model, padding_idx=pad_token_id)
-        self.pos_emb = SinusoidalPositionEncoding(d_model, max_len=max_seq_len)
+        self.tok_emb = nn.Embedding(self.vocab_size, d_model, padding_idx=pad_token_id)
+        self.pos_emb = RotaryPositionEncoding(d_model // nhead, max_seq_len)
         self.drop = nn.Dropout(dropout)
 
         encoder_layer = TransformerEncoderLayer(
@@ -284,9 +290,13 @@ class BlockDiffusionTransformer(nn.Module):
         )
         self.encoder = TransformerEncoder(encoder_layer, num_layers=num_layers)
         self.ln_f = nn.LayerNorm(d_model)
-        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
-        self.lm_head.weight = self.tok_emb.weight
+        self.lm_head = nn.Linear(d_model, self.vocab_size, bias=False)
+        # One matrix, registered on both modules. parameters() yields it once.
+        if weight_tying:
+            self.lm_head.weight = self.tok_emb.weight
         nn.init.normal_(self.tok_emb.weight, mean=0.0, std=0.02)
+        if not weight_tying:
+            nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
         with torch.no_grad():
             self.tok_emb.weight[self.pad_token_id].zero_()
 
@@ -299,7 +309,7 @@ class BlockDiffusionTransformer(nn.Module):
             )
 
     def _embed(self, token_ids: torch.Tensor, start: int = 0) -> torch.Tensor:
-        """Token + absolute position embeddings with dropout."""
+        """Token + position embeddings with dropout."""
         return self.drop(self.pos_emb(self.tok_emb(token_ids), start=start))
 
     def _embed_pair(
@@ -386,10 +396,13 @@ class BlockDiffusionTransformer(nn.Module):
             full_padding = torch.cat([padding_mask, padding_mask], dim=1)
             attn = attention_mask_key_padding(attn, full_padding)
 
+        idx = torch.arange(seq_len, device=input_ids.device)
         h = self.encoder(
             self._embed_pair(noisy_ids, input_ids),
             attn_mask=attn,
             use_cache=False,
+            qk_encoder=self.pos_emb.encode_qk,
+            pos=torch.cat((idx, idx)),
         )
         logits = self.lm_head(self.ln_f(h[:, :seq_len]))
 
@@ -417,6 +430,8 @@ class BlockDiffusionTransformer(nn.Module):
             **(model_kwargs or {}),
         )
 
+        # SUBS: [MASK] is not a clean token, so the tied mask row gets no loss gradient.
+        logits = self._suppress_mask_logit(logits)
         log_probs = F.log_softmax(logits, dim=-1)
         token_log_p = log_probs.gather(-1, input_ids.unsqueeze(-1)).squeeze(-1)
         # weight * log p is >= 0 in expectation (alpha' < 0, log p <= 0)
@@ -436,38 +451,50 @@ class BlockDiffusionTransformer(nn.Module):
         """Pad-aware NELBO PPL: exp(sum L_NELBO / sum L_j)."""
         return math.exp(loss)
 
+    def _suppress_mask_logit(self, logits: torch.Tensor) -> torch.Tensor:
+        """SUBS: set the [MASK] logit to -inf. Out of place, so autograd keeps the other rows."""
+        return logits.masked_fill(
+            torch.arange(logits.size(-1), device=logits.device) == self.mask_token_id,
+            float("-inf"),
+        )
+
     def _probs_from_logits(
         self,
         logits: torch.Tensor,
         temperature: float = 1.0,
         top_k: int | None = None,
     ) -> torch.Tensor:
-        """Categorical over clean tokens; [MASK] gets probability 0."""
-        logits = logits.clone()
-        logits[..., self.mask_token_id] = float("-inf")
-
-        if temperature == 0:
-            return F.one_hot(logits.argmax(dim=-1), self.vocab_size).to(logits.dtype)
-
-        step_logits = logits / temperature
-        if top_k is not None:
-            k = min(top_k, step_logits.size(-1))
-            values, _ = torch.topk(step_logits, k, dim=-1)
-            step_logits = step_logits.clone()
-            step_logits[step_logits < values[..., -1, None]] = float("-inf")
-        return F.softmax(step_logits, dim=-1)
+        """SUBS: zero mask probability; categorical over clean tokens only."""
+        return logits_to_probs(self._suppress_mask_logit(logits), temperature, top_k)
 
     def _predict_block_logits(
         self,
         noisy_block: torch.Tensor,
         start: int,
+        rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Denoise one block using cached clean KV for earlier blocks."""
+        """Denoise one block using cached clean KV for earlier blocks.
+
+        rows: optional 1-D long index into the cached batch. noisy_block must
+        already be that subset. Ignored when start == 0 (there is no prefix).
+        """
         if start == 0:
             past_kv = None
         else:
+            if rows is None:
+                k_rows = slice(None)
+            else:
+                if rows.ndim != 1 or noisy_block.shape[0] != rows.shape[0]:
+                    raise ValueError(
+                        "rows must be a 1-D index with one entry per noisy_block row, "
+                        f"got rows {tuple(rows.shape)} and batch {noisy_block.shape[0]}"
+                    )
+                k_rows = rows
             past_kv = [
-                (layer.self_attn.cache.k[:, :, :start], layer.self_attn.cache.v[:, :, :start])
+                (
+                    layer.self_attn.cache.k[k_rows, :, :start],
+                    layer.self_attn.cache.v[k_rows, :, :start],
+                )
                 for layer in self.encoder.layers
             ]
         h = self.encoder(
@@ -475,6 +502,7 @@ class BlockDiffusionTransformer(nn.Module):
             attn_mask=None,
             use_cache=False,
             past_kv=past_kv,
+            qk_encoder=self.pos_emb.encode_qk,
         )
         return self.lm_head(self.ln_f(h))
 
@@ -484,6 +512,7 @@ class BlockDiffusionTransformer(nn.Module):
             self._embed(clean_block, start=start),
             attn_mask=None,
             use_cache=True,
+            qk_encoder=self.pos_emb.encode_qk,
         )
 
     def _absorbing_reverse_step(
@@ -520,6 +549,22 @@ class BlockDiffusionTransformer(nn.Module):
         x_s = torch.multinomial(flat.clamp_min(0.0), num_samples=1).view_as(x_t)
         return torch.where(x_t != self.mask_token_id, x_t, x_s)
 
+    def _block_probs(
+        self,
+        x: torch.Tensor,
+        start: int,
+        temperature: float,
+        top_k: int | None,
+        rows: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """p(x0 | x) for a block, optionally on a batch-row subset."""
+        block = x if rows is None else x[rows]
+        return self._probs_from_logits(
+            self._predict_block_logits(block, start, rows=rows),
+            temperature=temperature,
+            top_k=top_k,
+        )
+
     def _sample_block(
         self,
         batch_size: int,
@@ -529,7 +574,12 @@ class BlockDiffusionTransformer(nn.Module):
         top_k: int | None,
         device: torch.device,
     ) -> torch.Tensor:
-        """Reverse-denoise one block from all-[MASK] (Alg. 2 Sample)."""
+        """Reverse-denoise one block from all-[MASK] (Alg. 2).
+
+        The denoiser has no time input and unmasked tokens stay fixed, so
+        p(x0 | x) is cached until that row changes and still contains [MASK]
+        (MDLM / Ou et al. efficient ancestral sampling).
+        """
         x = torch.full(
             (batch_size, self.block_size),
             self.mask_token_id,
@@ -537,39 +587,24 @@ class BlockDiffusionTransformer(nn.Module):
             device=device,
         )
 
-        if self.noise_schedule_kind == "continuous":
-            timesteps = torch.linspace(
-                self.noise_omega, self.noise_beta, num_steps + 1, device=device
-            )
-        else:
-            timesteps = torch.linspace(1.0, 0.0, num_steps + 1, device=device)
-
-        schedule_kwargs = dict(
-            beta=self.noise_beta,
-            omega=self.noise_omega,
-            kind=self.noise_schedule_kind,
-        )
+        alphas = torch.linspace(0.0, 1.0, num_steps + 1, device=device)
+        p_x0 = self._block_probs(x, start, temperature, top_k)
 
         for i in range(num_steps):
             if not (x == self.mask_token_id).any():
                 break
-            t = float(timesteps[i].item())
-            s = float(timesteps[i + 1].item())
-            alpha_t = float(clipped_noise_schedule(t, **schedule_kwargs))
-            alpha_s = float(clipped_noise_schedule(s, **schedule_kwargs))
-            p_x0 = self._probs_from_logits(
-                self._predict_block_logits(x, start),
-                temperature=temperature,
-                top_k=top_k,
-            )
-            x = self._absorbing_reverse_step(x, p_x0, alpha_t, alpha_s)
+            alpha_t = float(alphas[i].item())
+            alpha_s = float(alphas[i + 1].item())
+            x_next = self._absorbing_reverse_step(x, p_x0, alpha_t, alpha_s)
+            changed = (x_next != x).any(dim=-1)
+            x = x_next
+            need = changed & (x == self.mask_token_id).any(dim=-1)
+            if need.any():
+                idx = need.nonzero(as_tuple=True)[0]
+                p_x0 = p_x0.clone()
+                p_x0[idx] = self._block_probs(x, start, temperature, top_k, rows=idx)
 
         if (x == self.mask_token_id).any():
-            p_x0 = self._probs_from_logits(
-                self._predict_block_logits(x, start),
-                temperature=temperature,
-                top_k=top_k,
-            )
             flat = p_x0.reshape(-1, self.vocab_size)
             x0 = torch.multinomial(flat.clamp_min(0.0), num_samples=1).view_as(x)
             x = torch.where(x == self.mask_token_id, x0, x)

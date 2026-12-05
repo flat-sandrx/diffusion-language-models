@@ -12,7 +12,7 @@ from torch.utils.data import DataLoader, Dataset
 from core.training import ModelSaver, Trainer
 from set_diffusion.set_diffusion import get_wk
 from set_diffusion.set_dlm import SetDLM
-from set_diffusion.tokenizer import (
+from core.tokenizer import (
     DEFAULT_HF_NAME,
     DEFAULT_HUFFMAN_VOCAB,
     TOKENIZER_KINDS,
@@ -65,7 +65,7 @@ def train(path: str = "tinyshakespear.txt", L: int = 64, w: float | None = None,
     text = open(path).read()
     initialize_tokenizer({"type": tokenizer, "name": hf_name, "vocab": huffman_vocab}, text)
     # read the globals AFTER initialization
-    _, _, vocab_size, mask_id = get_tokenizer()
+    _, _, vocab_size, mask_id, pad_id = get_tokenizer()
     data = encode_text(text)
 
     # w and k not given explicitly come from get_wk(L, S, Nov)
@@ -79,13 +79,24 @@ def train(path: str = "tinyshakespear.txt", L: int = 64, w: float | None = None,
     val = DataLoader(WindowDataset(data[split:], L, 20 * B), batch_size=B)
 
     device = torch.device("cuda" if cuda_supported() else "cpu")
-    model = SetDLM(vocab_size, d=d, h=h, n_layers=n_layers, max_pos=L)
+    model = SetDLM(
+        vocab_size,
+        pad_token_id=pad_id,
+        mask_token_id=mask_id,
+        d=d,
+        h=h,
+        n_layers=n_layers,
+        max_pos=L,
+        norm_first=True,
+    )
 
     # everything needed to rebuild the model; the weights of the best val epoch go in model.pt
     ckpt = Path(checkpoint_dir)
     ckpt.mkdir(parents=True, exist_ok=True)
     (ckpt / "config.json").write_text(
         json.dumps({"vocab_size": vocab_size, "d": d, "h": h, "n_layers": n_layers, "max_pos": L,
+                    "pad_token_id": pad_id, "mask_token_id": mask_id, "norm_first": True,
+                    "weight_tying": model.weight_tying,
                     "tokenizer": tokenizer_config(),
                     # mean letters per token on the training text, for the prompt display
                     "avg_token_len": len(text) / len(data)})
@@ -154,13 +165,41 @@ def prompt(argv: list[str] | None = None) -> None:
     ap.add_argument("--tokens", type=int, default=200, help="number of tokens to generate")
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--top-k", type=int, default=None)
+    ap.add_argument("--window", type=int, default=None,
+                    help="positions that can be predicted at once (default: N_ov of training, else 2*S)")
+    ap.add_argument("--parallel", type=int, default=None,
+                    help="tokens kept per step (default: S of training, else 4); 1 = one token per step")
     args = ap.parse_args(argv)
 
     ckpt = Path(args.checkpoint)
     config = json.loads((ckpt / "config.json").read_text())
-    # checkpoints saved before the choice existed have no entry: they used letters
-    load_tokenizer(str(ckpt / "tokenizer.pt"), config.pop("tokenizer", None))
-    avg_token_len = config.pop("avg_token_len", 1.0)
+    if "model" in config:
+        # checkpoint from src/train.py: GPT-2 tokens, hyperparameters under other names
+        load_tokenizer("", {"type": "hf", "name": "gpt2"})
+        S = config.get("S") or 4
+        default_window = config.get("nov") or 2 * S
+        avg_token_len = 4.0  # GPT-2 tokens are about 4 letters on English text
+        config = {
+            "vocab_size": config["vocab_size"],
+            "d": config["d_model"],
+            "h": config["heads"],
+            "n_layers": config["layers"],
+            "max_pos": config["seq_len"],
+            "dropout": config["dropout"],
+            "pad_token_id": config["pad_token_id"],
+            "mask_token_id": config["mask_token_id"],
+            "norm_first": config.get("norm_first", True),
+            "weight_tying": config.get("weight_tying", False),
+        }
+    else:
+        # checkpoints saved before the choice existed have no entry: they used letters
+        load_tokenizer(str(ckpt / "tokenizer.pt"), config.pop("tokenizer", None))
+        avg_token_len = config.pop("avg_token_len", 1.0)
+        # separate matrices, same as the train.py checkpoints above
+        config.setdefault("weight_tying", False)
+        S, default_window = 4, 8
+    window = args.window or default_window
+    parallel = args.parallel or S
     device = torch.device("cuda" if cuda_supported() else "cpu")
     model = SetDLM(**config)
     model.load_state_dict(torch.load(ckpt / "model.pt", map_location=device))
@@ -171,16 +210,17 @@ def prompt(argv: list[str] | None = None) -> None:
     except KeyError as e:
         ap.error(f"letter {e} was not in the training text")
     live = _LiveText(sys.stdout) if sys.stdout.isatty() else None
-    mask = "#" * max(1, round(avg_token_len))  # stands for one token not generated yet
+    mask = "#" * max(1, round(avg_token_len))  # stands for one position that can be predicted now
 
-    def show(cur: torch.Tensor) -> None:
-        done = cur.size(1) - len(ids)
-        live.draw(decode_text(cur[0].cpu()) + mask * (args.tokens - done))
+    def show(revealed: dict[int, int], queried: list[int]) -> None:
+        # text so far, with # at every position of the window that is still open;
+        # positions after the window are not shown
+        last = max(max(revealed), max(queried, default=-1))
+        live.draw("".join(decode_text(torch.tensor([revealed[p]])) if p in revealed else mask
+                          for p in range(last + 1)))
 
-    if live:
-        live.draw(args.text + mask * args.tokens)
-    out = model.generate(ids[None].to(device), args.tokens, args.temperature, args.top_k,
-                         callback=show if live else None)
+    out = model.generate_window(ids[None].to(device), args.tokens, window, parallel,
+                                args.temperature, args.top_k, callback=show if live else None)
     final = decode_text(out[0].cpu())
     if live:
         live.draw(final)

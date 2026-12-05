@@ -1,11 +1,46 @@
+"""Tokenizers for AR / block / set LMs (letter, huffman, Hugging Face)."""
+
+from __future__ import annotations
+
+from typing import Any
 import numpy as np
 import torch
+
+
+def ensure_special_tokens(tokenizer: Any) -> Any:
+    """Ensure `pad_token` and `mask_token` exist on a transformers tokenizer.
+
+    Missing specials are appended with `add_special_tokens` (ids land at the end
+    of the vocab). Tokenizers that already define them (e.g. BERT) are unchanged.
+
+    Returns the same tokenizer for chaining.
+    """
+    if tokenizer.pad_token is None:
+        tokenizer.add_special_tokens({"pad_token": "[PAD]"})
+    if tokenizer.mask_token is None:
+        tokenizer.add_special_tokens({"mask_token": "[MASK]"})
+    return tokenizer
+
+
+def tokenize_with_eos(tokenizer: Any, batch: dict[str, Any], seq_len: int) -> dict[str, Any]:
+    """Truncate each document to ``seq_len - 1`` and append EOS (pad elsewhere)."""
+    out = tokenizer(
+        batch["text"],
+        truncation=True,
+        max_length=seq_len - 1,
+        padding=False,
+    )
+    eos = tokenizer.eos_token_id
+    out["input_ids"] = [ids + [eos] for ids in out["input_ids"]]
+    out["attention_mask"] = [m + [1] for m in out["attention_mask"]]
+    return out
 
 
 _tokens_to_ids = {}
 _ids_to_tokens = {}
 vocab_size = 0
 mask_id = None
+pad_id = None
 
 DEFAULT_HUFFMAN_VOCAB = 512
 TOKENIZER_KINDS = ("letter", "hf", "huffman")
@@ -26,9 +61,21 @@ def _check_initialized():
 
 
 def get_tokenizer():
-    """(tokens→ids, ids→tokens, vocab_size, mask_id); the maps are empty for the hf tokenizer."""
+    """(tokens→ids, ids→tokens, vocab_size, mask_id, pad_id); maps empty for the hf tokenizer."""
     _check_initialized()
-    return _tokens_to_ids, _ids_to_tokens, vocab_size, mask_id
+    return _tokens_to_ids, _ids_to_tokens, vocab_size, mask_id, pad_id
+
+
+def _append_special(name: str) -> int:
+    """Append an in-vocab special to the active letter/huffman maps; return its id."""
+    global vocab_size, _tokens_to_ids, _ids_to_tokens, _token_strs
+    tid = vocab_size
+    _ids_to_tokens[tid] = name
+    _tokens_to_ids[name] = tid
+    if _token_strs is not None:
+        _token_strs.append(name)
+    vocab_size += 1
+    return tid
 
 
 def tokenizer_config() -> dict:
@@ -57,17 +104,18 @@ def initialize_tokenizer(config: dict, dataset: str | None = None):
 
 def save_tokenizer(path: str):
     """Save the tokenizer to a file."""
-    global _tokens_to_ids, _ids_to_tokens, vocab_size, mask_id
+    global _tokens_to_ids, _ids_to_tokens, vocab_size, mask_id, pad_id
     _check_initialized()
     if _kind == "hf":
         return  # rebuilt from its name in the config, nothing to store
     if _kind == "huffman":
         return  # the dictionary lives in the config (tokenizer_config)
-    torch.save((_tokens_to_ids, _ids_to_tokens, vocab_size, mask_id), path)
+    torch.save((_tokens_to_ids, _ids_to_tokens, vocab_size, mask_id, pad_id), path)
+
 
 def load_tokenizer(path: str, config: dict | None = None):
     """Load the tokenizer of a checkpoint: `config` is its saved tokenizer_config() (letter if None)."""
-    global _tokens_to_ids, _ids_to_tokens, vocab_size, mask_id, _kind, _hf, _hf_name
+    global _tokens_to_ids, _ids_to_tokens, vocab_size, mask_id, pad_id, _kind, _hf, _hf_name
     if config is not None and config["type"] == "hf":
         initialize_hf_tokenizer(config.get("name") or DEFAULT_HF_NAME)
         return
@@ -78,45 +126,37 @@ def load_tokenizer(path: str, config: dict | None = None):
             _set_huffman(**torch.load(path))
         return
     _kind, _hf, _hf_name = "letter", None, None
-    _tokens_to_ids, _ids_to_tokens, vocab_size, mask_id = torch.load(path)
+    _tokens_to_ids, _ids_to_tokens, vocab_size, mask_id, pad_id = torch.load(path)
+
 
 def initialize_letter_tokenizer(dataset: str):
-    """Tokenize from letters, and add a special token for masking.
+    """Tokenize from letters; append in-vocab [PAD] and [MASK].
 
-    The mask token is only added to the ids→tokens mapping, not the tokens→ids mapping.
-    This is because the mask token is not part of the original dataset, and we don't want 
-    to assign it an id that could conflict with existing tokens.
-    
     This loads the whole dataset so it's only for small examples."""
-    global _tokens_to_ids, _ids_to_tokens, vocab_size, mask_id, _kind, _hf, _hf_name
+    global _tokens_to_ids, _ids_to_tokens, vocab_size, mask_id, pad_id, _kind, _hf, _hf_name
     _kind, _hf, _hf_name = "letter", None, None
     _reset_huffman()
     _tokens_to_ids = {
         c: i for i, c in enumerate(sorted(set(dataset)))
     }
     _ids_to_tokens = {v: k for k, v in _tokens_to_ids.items()}
-
     vocab_size = len(_tokens_to_ids)
-
-    # add the special token for masking
-    _ids_to_tokens[vocab_size] = "[MASK]"
-    mask_id = vocab_size
+    pad_id = _append_special("[PAD]")
+    mask_id = _append_special("[MASK]")
 
 
 def initialize_hf_tokenizer(name: str = DEFAULT_HF_NAME):
-    """Use the classic pretrained transformers tokenizer `name`, plus an extra mask id.
-
-    The mask id is vocab_size, outside the tokenizer's own vocabulary (the model's
-    embedding table has one extra row for it)."""
-    global _tokens_to_ids, _ids_to_tokens, vocab_size, mask_id, _kind, _hf, _hf_name
+    """Use a pretrained transformers tokenizer with in-vocab pad and mask."""
+    global _tokens_to_ids, _ids_to_tokens, vocab_size, mask_id, pad_id, _kind, _hf, _hf_name
     from transformers import AutoTokenizer
 
-    _hf = AutoTokenizer.from_pretrained(name)
+    _hf = ensure_special_tokens(AutoTokenizer.from_pretrained(name))
     _hf_name, _kind = name, "hf"
     _reset_huffman()
     _tokens_to_ids, _ids_to_tokens = {}, {}
     vocab_size = len(_hf)
-    mask_id = vocab_size
+    pad_id = _hf.pad_token_id
+    mask_id = _hf.mask_token_id
 
 
 def _reset_huffman():
@@ -125,7 +165,7 @@ def _reset_huffman():
 
 
 def _set_huffman(chars: list[str], merges: list[tuple[int, int]]):
-    global _tokens_to_ids, _ids_to_tokens, vocab_size, mask_id, _kind, _hf, _hf_name
+    global _tokens_to_ids, _ids_to_tokens, vocab_size, mask_id, pad_id, _kind, _hf, _hf_name
     global _chars, _merges, _token_strs, _char_ids
     _kind, _hf, _hf_name = "huffman", None, None
     _chars, _merges = list(chars), [tuple(m) for m in merges]
@@ -133,9 +173,11 @@ def _set_huffman(chars: list[str], merges: list[tuple[int, int]]):
     _token_strs = list(_chars)
     for x, y in _merges:
         _token_strs.append(_token_strs[x] + _token_strs[y])
-    _tokens_to_ids, _ids_to_tokens = {}, {}
+    _tokens_to_ids = {s: i for i, s in enumerate(_token_strs)}
+    _ids_to_tokens = {i: s for i, s in enumerate(_token_strs)}
     vocab_size = len(_token_strs)
-    mask_id = vocab_size
+    pad_id = _append_special("[PAD]")
+    mask_id = _append_special("[MASK]")
 
 
 def _merge_pair(ids: np.ndarray, x: int, y: int, new: int) -> np.ndarray:
@@ -193,14 +235,15 @@ def encode_text(text: str) -> torch.Tensor:
 
 
 def decode_text(ids: torch.Tensor) -> str:
-    """Decode ids to a string with the active tokenizer; the mask id shows as [MASK]."""
+    """Decode ids to a string with the active tokenizer; pad/mask show as their names."""
     _check_initialized()
     if _kind == "hf":
         return "".join(
-            "[MASK]" if i == mask_id else _hf.decode([i]) for i in ids.tolist()
+            "[MASK]" if i == mask_id else "[PAD]" if i == pad_id else _hf.decode([i])
+            for i in ids.tolist()
         )
     if _kind == "huffman":
-        return "".join("[MASK]" if i == mask_id else _token_strs[i] for i in ids.tolist())
+        return "".join(_token_strs[i] for i in ids.tolist())
     return "".join(decode_tokens(ids))
 
 
@@ -211,6 +254,7 @@ def encode_tokens(tokens: list[str]) -> torch.Tensor:
     if not _tokens_to_ids:
         raise ValueError("Tokenizer has not been initialized.")
     return torch.tensor([_tokens_to_ids[t] for t in tokens], dtype=torch.long)
+
 
 def decode_tokens(ids: torch.Tensor) -> list[str]:
     """Decode a tensor of ids into a list of tokens."""
