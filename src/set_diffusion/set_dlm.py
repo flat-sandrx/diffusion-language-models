@@ -131,6 +131,7 @@ class SetDLM(nn.Module):
         parallel: int = 4,
         temperature: float = 1.0,
         top_k: int | None = None,
+        top_p: float | None = None,
         callback=None,
     ) -> torch.Tensor:
         """Sliding-window sampling of a single (1, t) prompt, several tokens per step.
@@ -174,7 +175,7 @@ class SetDLM(nn.Module):
             mask[C:, C:] = torch.eye(Q, dtype=torch.bool, device=dev)
 
             logits = self._suppress_mask_logit(self(inputs, pos, mask)[0, C:])  # (Q, vocab)
-            sampled = sample_logits(logits, temperature, top_k)  # (Q, 1)
+            sampled = sample_logits(logits, temperature, top_k, top_p)  # (Q, 1)
             conf = F.softmax(logits, dim=-1).gather(-1, sampled)[:, 0]
             for i in conf.topk(min(parallel, Q, end - len(revealed))).indices.tolist():
                 revealed[queried[i]] = int(sampled[i, 0])
@@ -191,6 +192,8 @@ class SetDLM(nn.Module):
         max_new_tokens: int = 100,
         temperature: float = 1.0,
         top_k: int | None = None,
+        top_p: float | None = None,
+        eos_token_id: int | None = None,
         callback=None,
     ) -> torch.Tensor:
         """Extend (B, t) prompt ids left to right, one token per step, with a KV cache.
@@ -209,11 +212,11 @@ class SetDLM(nn.Module):
         self.encoder.init_cache(input_ids.size(0), self.max_pos, device=input_ids.device,
                                 dtype=self.emb.weight.dtype)
         try:
-            return self._generate_cached(input_ids, max_new_tokens, temperature, top_k, callback)
+            return self._generate_cached(input_ids, max_new_tokens, temperature, top_k, top_p, callback)
         finally:
             self.encoder.release_cache()
 
-    def _generate_cached(self, input_ids, max_new_tokens, temperature, top_k, callback=None):
+    def _generate_cached(self, input_ids, max_new_tokens, temperature, top_k, top_p=None, callback=None):
         L, B, dev = self.max_pos, input_ids.size(0), input_ids.device
         cached_start = 0
         for _ in range(max_new_tokens):
@@ -240,7 +243,10 @@ class SetDLM(nn.Module):
             x = self.encoder(self.emb(q), use_cache=False, past_kv=past,
                             qk_encoder=self.pos_emb.encode_qk, pos=pos)
             logits = self._suppress_mask_logit(self.head(self.norm(x))[:, 0])
-            input_ids = torch.cat((input_ids, sample_logits(logits, temperature, top_k)), dim=1)
+            next_id = sample_logits(logits, temperature, top_k, top_p)
+            input_ids = torch.cat((input_ids, next_id), dim=1)
             if callback is not None:
                 callback(input_ids)
+            if eos_token_id is not None and (next_id == eos_token_id).all():
+                break
         return input_ids
