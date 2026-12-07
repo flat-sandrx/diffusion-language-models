@@ -1,0 +1,124 @@
+{
+  "task": "gen",
+  "model": "ar",
+  "checkpoint": "checkpoints_full/ar",
+  "gpu": "NVIDIA L40S",
+  "params": 32051200,
+  "args": {
+    "task": "all",
+    "checkpoint": "checkpoints_full/ar",
+    "model": null,
+    "out": "eval_results_k40/ar",
+    "results": "eval_results",
+    "stories": "data/TinyStories_validation.parquet",
+    "split": "validation",
+    "pool": 6000,
+    "ext_lm": "gpt2-large",
+    "device": null,
+    "seed": 0,
+    "temperature": 1.0,
+    "top_k": 40,
+    "n_ppl": 2000,
+    "ppl_batch": 64,
+    "ppl_repeats": 5,
+    "elbo_repeats": 20,
+    "suffix_lookahead": 16,
+    "tasks": [
+      "gen",
+      "infill"
+    ],
+    "n_gen": 1000,
+    "prompt_len": 16,
+    "new_tokens": 128,
+    "gen_batch": 50,
+    "mauve_seeds": 3,
+    "n_infill": 500,
+    "gaps": [
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "suffix_len": 32,
+    "rerank_k": 16,
+    "speed_batches": [
+      1,
+      16
+    ],
+    "speed_reps": 5
+  },
+  "results": {
+    "n": 1000,
+    "prompt_len": 16,
+    "new_tokens": 128,
+    "human": {
+      "ext_ppl": 6.934826053019143,
+      "ext_nll_item": {
+        "mean": 1.9365693425324957,
+        "ci95": 0.013938244349353326,
+        "n": 1000
+      },
+      "mauve": {
+        "mean": 0.9589281011975871,
+        "std": 0.006088114113755056,
+        "seeds": [
+          0.950458727268583,
+          0.9645044211712184,
+          0.9618211551529599
+        ]
+      },
+      "distinct": {
+        "d1": 0.0356328125,
+        "d2": 0.27021259842519685,
+        "d3": 0.5810793650793651
+      },
+      "repeat4": 0.018648000000000012
+    },
+    "configs": {
+      "ar": {
+        "sec_per_sample": 0.009321686815004795,
+        "mean_len": 126.927,
+        "frac_eos_early": 0.069,
+        "rouge": {
+          "rouge1": {
+            "mean": 0.3667799242596455,
+            "ci95": 0.003805441925119513,
+            "n": 1000
+          },
+          "rouge2": {
+            "mean": 0.08009147385274376,
+            "ci95": 0.0025251556942142653,
+            "n": 1000
+          },
+          "rougeL": {
+            "mean": 0.21024013237882383,
+            "ci95": 0.002430310395463895,
+            "n": 1000
+          }
+        },
+        "distinct": {
+          "d1": 0.029071828688931434,
+          "d2": 0.24484026459774313,
+          "d3": 0.5548440289128851
+        },
+        "repeat4": 0.018864803311337493,
+        "mauve": {
+          "mean": 0.9493781809487506,
+          "std": 0.013073712033630185,
+          "seeds": [
+            0.944725412347806,
+            0.9362078969696546,
+            0.9672012335287912
+          ]
+        },
+        "ext_ppl": 8.683129362803388,
+        "ext_nll_item": {
+          "mean": 2.162484836939615,
+          "ci95": 0.016832253849972355,
+          "n": 1000
+        }
+      }
+    }
+  }
+}

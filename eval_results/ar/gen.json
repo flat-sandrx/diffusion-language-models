@@ -1,0 +1,121 @@
+{
+  "task": "gen",
+  "model": "ar",
+  "checkpoint": "checkpoints_full/ar",
+  "gpu": "NVIDIA L40S",
+  "params": 32051200,
+  "args": {
+    "task": "all",
+    "checkpoint": "checkpoints_full/ar",
+    "model": null,
+    "out": "eval_results/ar",
+    "results": "eval_results",
+    "stories": "data/TinyStories_validation.parquet",
+    "split": "validation",
+    "pool": 6000,
+    "ext_lm": "gpt2-large",
+    "device": null,
+    "seed": 0,
+    "temperature": 1.0,
+    "top_k": null,
+    "n_ppl": 2000,
+    "ppl_batch": 64,
+    "ppl_repeats": 5,
+    "elbo_repeats": 20,
+    "suffix_lookahead": 16,
+    "tasks": null,
+    "n_gen": 1000,
+    "prompt_len": 16,
+    "new_tokens": 128,
+    "gen_batch": 50,
+    "mauve_seeds": 3,
+    "n_infill": 500,
+    "gaps": [
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "suffix_len": 32,
+    "rerank_k": 16,
+    "speed_batches": [
+      1,
+      16
+    ],
+    "speed_reps": 5
+  },
+  "results": {
+    "n": 1000,
+    "prompt_len": 16,
+    "new_tokens": 128,
+    "human": {
+      "ext_ppl": 6.934826053019143,
+      "ext_nll_item": {
+        "mean": 1.9365693425324957,
+        "ci95": 0.013938244349353326,
+        "n": 1000
+      },
+      "mauve": {
+        "mean": 0.9589281011975871,
+        "std": 0.006088114113755056,
+        "seeds": [
+          0.950458727268583,
+          0.9645044211712184,
+          0.9618211551529599
+        ]
+      },
+      "distinct": {
+        "d1": 0.0356328125,
+        "d2": 0.27021259842519685,
+        "d3": 0.5810793650793651
+      },
+      "repeat4": 0.018648000000000012
+    },
+    "configs": {
+      "ar": {
+        "sec_per_sample": 0.00823196128103882,
+        "mean_len": 126.708,
+        "frac_eos_early": 0.081,
+        "rouge": {
+          "rouge1": {
+            "mean": 0.36016763723273776,
+            "ci95": 0.003645687257161601,
+            "n": 1000
+          },
+          "rouge2": {
+            "mean": 0.07640337318325091,
+            "ci95": 0.002493233239415934,
+            "n": 1000
+          },
+          "rougeL": {
+            "mean": 0.20762313207986974,
+            "ci95": 0.002457349237818096,
+            "n": 1000
+          }
+        },
+        "distinct": {
+          "d1": 0.03854531679136282,
+          "d2": 0.28572564991885957,
+          "d3": 0.5990152997401931
+        },
+        "repeat4": 0.014865145255819983,
+        "mauve": {
+          "mean": 0.9231994961853499,
+          "std": 0.013969175029410747,
+          "seeds": [
+            0.9397107770646239,
+            0.9055502419949906,
+            0.924337469496435
+          ]
+        },
+        "ext_ppl": 12.613340535231208,
+        "ext_nll_item": {
+          "mean": 2.535977604652486,
+          "ci95": 0.03218013780202678,
+          "n": 1000
+        }
+      }
+    }
+  }
+}

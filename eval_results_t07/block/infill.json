@@ -1,0 +1,681 @@
+{
+  "task": "infill",
+  "model": "block",
+  "checkpoint": "checkpoints_full/block",
+  "gpu": "NVIDIA L40S",
+  "params": 32051200,
+  "args": {
+    "task": "all",
+    "checkpoint": "checkpoints_full/block",
+    "model": null,
+    "out": "eval_results_t07/block",
+    "results": "eval_results",
+    "stories": "data/TinyStories_validation.parquet",
+    "split": "validation",
+    "pool": 6000,
+    "ext_lm": "gpt2-large",
+    "device": null,
+    "seed": 0,
+    "temperature": 0.7,
+    "top_k": null,
+    "n_ppl": 2000,
+    "ppl_batch": 64,
+    "ppl_repeats": 5,
+    "elbo_repeats": 20,
+    "suffix_lookahead": 16,
+    "tasks": [
+      "gen",
+      "infill"
+    ],
+    "n_gen": 1000,
+    "prompt_len": 16,
+    "new_tokens": 128,
+    "gen_batch": 50,
+    "mauve_seeds": 3,
+    "n_infill": 500,
+    "gaps": [
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "suffix_len": 32,
+    "rerank_k": 16,
+    "speed_batches": [
+      1,
+      16
+    ],
+    "speed_reps": 5
+  },
+  "results": {
+    "suffix_len": 32,
+    "gaps": {
+      "4": {
+        "n": 500,
+        "methods": {
+          "reference": {
+            "token_acc": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "exact": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "rougeL": {
+              "mean": 0.992,
+              "ci95": 0.007816397337307596,
+              "n": 500
+            },
+            "rouge1": {
+              "mean": 0.992,
+              "ci95": 0.007816397337307596,
+              "n": 500
+            },
+            "mid_nll": {
+              "mean": 1.925235567887624,
+              "ci95": 0.08701744722446465,
+              "n": 500
+            },
+            "suffix_nll": {
+              "mean": 1.8646238367557526,
+              "ci95": 0.032682494331488204,
+              "n": 500
+            }
+          },
+          "block-prefix-s4": {
+            "token_acc": {
+              "mean": 0.3225,
+              "ci95": 0.027554056544620217,
+              "n": 500
+            },
+            "exact": {
+              "mean": 0.082,
+              "ci95": 0.024073213379289634,
+              "n": 500
+            },
+            "rougeL": {
+              "mean": 0.33684761904761906,
+              "ci95": 0.027645979948749386,
+              "n": 500
+            },
+            "rouge1": {
+              "mean": 0.3391571428571428,
+              "ci95": 0.027771626406032653,
+              "n": 500
+            },
+            "mid_nll": {
+              "mean": 2.7093816747665405,
+              "ci95": 0.150399689835868,
+              "n": 500
+            },
+            "suffix_nll": {
+              "mean": 2.3054403822037486,
+              "ci95": 0.0402083417578797,
+              "n": 500
+            },
+            "sec_per_item": 0.010599781607976184,
+            "examples": [
+              {
+                "prefix": "Once upon a time, there was a shrimp named Sammy. Sammy lived in the ocean with his friends. One day, Sammy saw a big wave coming towards him. He was scared! He tried to swim away, but",
+                "original": " the wave was too",
+                "generated": " he was too fast",
+                "suffix": " strong. It carried him far away from his friends.\n\nSammy was very sad and felt alone. He saw an angry crab nearby who looked like he"
+              },
+              {
+                "prefix": "Once upon a time, there was a little girl called Mary. Mary was very enthusiastic and was always happy. One day, Mary's mom and dad set off with her to visit a big barn. When they arrived, Mary was so excited! The barn was tall and big and had lots of animals living in it. Mary saw cows, horses, sheep and chickens all living in the barn. Mary's eyes lit up as she saw all the animals. She",
+                "original": " was so enthusiastic and",
+                "generated": " wanted to feed them",
+                "suffix": " couldn't wait to explore. \n\nMary raced around the barn, watching the animals and learning about their different characteristics. She was so curious, asking her"
+              },
+              {
+                "prefix": "Once upon a time, there was a green frog. He hopped around a big pond and liked to dance for fun. One day, the",
+                "original": " sun was very hot",
+                "generated": " frog was to rock",
+                "suffix": " and the frog was so hot that he needed to cool off. So, he danced in the pond to cool down. He kept hopping from side to side and"
+              },
+              {
+                "prefix": "Once upon a time, there was a young giraffe called Jack. He was very excited because today he was going on a safari. As he was waiting for his friends to join him on the big adventure, he decided to practice his stretching exercises. He lifted his long neck high in the air and stretched it out towards the sky. His legs reached out to the ground and he felt them tugging beneath him. \n\nWhen his friends arrived, they were all happily surprised to see how much Jack had stretched. Jack was very proud of himself and couldn't wait to see what wonders he might find on the safari.\n\nThe group soon arrived at a small stream. To everyone's surprise, the water tasted bitter! Jack was so surprised as he had never tasted anything like it before. He made a mental note never to drink that water again!\n\nBut Jack and his friends enjoyed the rest of their safari. They saw many different animals, they saw the sun set",
+                "original": " over the plains and",
+                "generated": " and they watched the",
+                "suffix": " the stars twinkle in the night sky. After a long day of exploring, the friends said goodbye with big hugs and even bigger plans to go on another saf"
+              },
+              {
+                "prefix": "Once upon a time, there was a little boy named Timmy. Timmy had a black cat named Mittens. Mittens was very soft and cuddly. One day, Timmy and Mittens were playing outside when Timmy saw a big tree. He dared Mittens to climb the tree with him.",
+                "original": " Mittens meowed",
+                "generated": " Mittens was scared",
+                "suffix": " nervously but followed Timmy up the tree. \n\nWhen they got to the top of the tree, Timmy accidentally fell and hurt his arm. His"
+              },
+              {
+                "prefix": "One day, a little boy named Tim went to the park. It was a fair day with a big, bright sun. He saw a small, soft cat. Tim wanted to touch the cat. He walked up to the cat and said, \"Hi, cat! Can I touch you?\"\n\nThe cat looked at Tim and said, \"Yes, you can touch me",
+                "original": ", but be gentle",
+                "generated": ".\" Tim smiled you",
+                "suffix": ".\" Tim was happy to meet the cat. He touched the cat softly, and the cat purred. They became good friends.\n\nTim and the cat"
+              },
+              {
+                "prefix": "Once upon a time, there was a big lion. He lived in a jungle with his friends. One day, he went to the circus with his friends.",
+                "original": " He gave his ticket",
+                "generated": " The lion was very",
+                "suffix": " to the lady and went inside the tent. \n\nThe lion saw a man with a big hat and a whip. He was making the animals do tricks"
+              },
+              {
+                "prefix": "Once upon a time, there was a little girl named Lily. She loved to play outside with her dog, a pretty",
+                "original": " golden retriever named",
+                "generated": " puppy. One day",
+                "suffix": " Max. One day, Lily and Max went on an adventure in the park. \n\nAs they were walking, Lily noticed that Max was sniffing around"
+              }
+            ],
+            "suffix_nll_delta": {
+              "mean": 0.4408165454479956,
+              "ci95": 0.02556984330500352,
+              "n": 500
+            }
+          }
+        }
+      },
+      "8": {
+        "n": 500,
+        "methods": {
+          "reference": {
+            "token_acc": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "exact": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "rougeL": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "rouge1": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "mid_nll": {
+              "mean": 1.879968449221717,
+              "ci95": 0.061018044832718304,
+              "n": 500
+            },
+            "suffix_nll": {
+              "mean": 1.8751835425822965,
+              "ci95": 0.031811903877924305,
+              "n": 500
+            }
+          },
+          "block-prefix-s4": {
+            "token_acc": {
+              "mean": 0.21825,
+              "ci95": 0.020108576874753113,
+              "n": 500
+            },
+            "exact": {
+              "mean": 0.014,
+              "ci95": 0.01030880379439548,
+              "n": 500
+            },
+            "rougeL": {
+              "mean": 0.2969146631146631,
+              "ci95": 0.02035689394848407,
+              "n": 500
+            },
+            "rouge1": {
+              "mean": 0.31149228549228547,
+              "ci95": 0.020931090634825483,
+              "n": 500
+            },
+            "mid_nll": {
+              "mean": 2.870702204363687,
+              "ci95": 0.11665836658536767,
+              "n": 500
+            },
+            "suffix_nll": {
+              "mean": 2.450014150388779,
+              "ci95": 0.03905446754489687,
+              "n": 500
+            },
+            "sec_per_item": 0.01154168619797565,
+            "examples": [
+              {
+                "prefix": "Once upon a time, there was a shrimp named Sammy. Sammy lived in the ocean with his friends. One day, Sammy saw a big wave coming towards him. He was scared! He tried to swim away, but",
+                "original": " the wave was too strong. It carried",
+                "generated": " he couldn't. \n\nSam",
+                "suffix": " him far away from his friends.\n\nSammy was very sad and felt alone. He saw an angry crab nearby who looked like he wanted to pinch him"
+              },
+              {
+                "prefix": "Once upon a time, there was a little girl called Mary. Mary was very enthusiastic and was always happy. One day, Mary's mom and dad set off with her to visit a big barn. When they arrived, Mary was so excited! The barn was tall and big and had lots of animals living in it. Mary saw cows, horses, sheep and chickens all living in the barn. Mary's eyes lit up as she saw all the animals. She was so enthusiastic and couldn't wait to explore. \n\nMary raced around",
+                "original": " the barn, watching the animals and learning",
+                "generated": " the barn and gave the animals a big",
+                "suffix": " about their different characteristics. She was so curious, asking her parents questions and wanted to pet them all. Mom and dad were happy to see her so intrigued and"
+              },
+              {
+                "prefix": "Once upon a time, there was a green frog. He hopped around a big pond and liked to dance for fun. One day, the sun was very hot and the frog was so hot that he needed to cool off. So, he danced in the pond to cool down. He kept hopping from side to side and",
+                "original": " up and down and he felt the cool",
+                "generated": " soon he was cool again. He was",
+                "suffix": " water against his body. The heat from the sun went away and soon he was feeling cold. He was so happy that he hopped out of the water and kept"
+              },
+              {
+                "prefix": "Once upon a time, there was a young giraffe called Jack. He was very excited because today he was going on a safari. As he was waiting for his friends to join him on the big adventure, he decided to practice his",
+                "original": " stretching exercises. He lifted his long neck",
+                "generated": " tricks.\n\nWhen they arrived,",
+                "suffix": " high in the air and stretched it out towards the sky. His legs reached out to the ground and he felt them tugging beneath him. \n\nWhen"
+              },
+              {
+                "prefix": "Once upon a time, there was a little boy named Timmy. Timmy had a black cat named Mittens. Mittens was very soft and cuddly. One day, Timmy and",
+                "original": " Mittens were playing outside when Timmy",
+                "generated": " Mittens went to the park. play",
+                "suffix": " saw a big tree. He dared Mittens to climb the tree with him. Mittens meowed nervously but followed Timmy up the tree. \n\n"
+              },
+              {
+                "prefix": "One day, a little boy named Tim went to the park. It was a fair day with a big, bright sun. He saw a small, soft cat. Tim wanted to touch the cat. He walked up to the cat and said, \"Hi, cat! Can I touch you?\"\n\nThe cat looked at Tim and said, \"Yes, you can touch me, but be gentle.\" Tim was happy to meet the cat. He touched the cat softly, and the cat purred. They became good",
+                "original": " friends.\n\nTim and the cat",
+                "generated": " friends and played together at the park every",
+                "suffix": " played in the park all day. They ran, jumped, and laughed together. When it was time to go home, Tim said, \"Bye, cat"
+              },
+              {
+                "prefix": "Once upon a time, there was a big lion. He lived in a jungle with his friends.",
+                "original": " One day, he went to the circus",
+                "generated": " One day, the lion went for a",
+                "suffix": " with his friends. He gave his ticket to the lady and went inside the tent. \n\nThe lion saw a man with a big hat and a whip"
+              },
+              {
+                "prefix": "Once upon a time, there was a little girl named Lily. She loved to play outside with her dog, a pretty",
+                "original": " golden retriever named Max. One day",
+                "generated": " scarf. One day, Lily went to",
+                "suffix": ", Lily and Max went on an adventure in the park. \n\nAs they were walking, Lily noticed that Max was sniffing around a lot. \""
+              }
+            ],
+            "suffix_nll_delta": {
+              "mean": 0.5748306078064827,
+              "ci95": 0.026739122474942565,
+              "n": 500
+            }
+          }
+        }
+      },
+      "16": {
+        "n": 500,
+        "methods": {
+          "reference": {
+            "token_acc": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "exact": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "rougeL": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "rouge1": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "mid_nll": {
+              "mean": 1.9117238420089087,
+              "ci95": 0.04495809341125117,
+              "n": 500
+            },
+            "suffix_nll": {
+              "mean": 1.8251456776511283,
+              "ci95": 0.033657168919988094,
+              "n": 500
+            }
+          },
+          "block-prefix-s4": {
+            "token_acc": {
+              "mean": 0.13425,
+              "ci95": 0.01268904369366421,
+              "n": 500
+            },
+            "exact": {
+              "mean": 0.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "rougeL": {
+              "mean": 0.27460224846833625,
+              "ci95": 0.012813793536020149,
+              "n": 500
+            },
+            "rouge1": {
+              "mean": 0.314013646107147,
+              "ci95": 0.013539403675873456,
+              "n": 500
+            },
+            "mid_nll": {
+              "mean": 2.9085119958528285,
+              "ci95": 0.08633121537324785,
+              "n": 500
+            },
+            "suffix_nll": {
+              "mean": 2.5121961408968896,
+              "ci95": 0.03952908930998499,
+              "n": 500
+            },
+            "sec_per_item": 0.014427779164048844,
+            "examples": [
+              {
+                "prefix": "Once upon a time, there was a shrimp named Sammy. Sammy lived in the ocean with his friends. One day, Sammy saw a big wave coming towards him. He was scared! He tried to swim away, but the wave was too strong. It carried him far away from his friends.\n",
+                "original": "\nSammy was very sad and felt alone. He saw an angry crab nearby",
+                "generated": "\nSammy was sad. He missed his friends in the ocean. He wished",
+                "suffix": " who looked like he wanted to pinch him. But then, the crab saw that Sammy was just a little shrimp and decided to help him instead. The crab helped"
+              },
+              {
+                "prefix": "Once upon a time, there was a little girl called Mary. Mary was very enthusiastic and was always happy. One day, Mary's mom and dad set off with her to visit a big barn. When they arrived, Mary was so excited! The barn was tall and big and had lots of animals living in it. Mary saw cows, horses, sheep and chickens all living in the barn. Mary's eyes lit up as she saw all the animals. She was so enthusiastic and couldn't wait to explore. \n\nMary raced around the barn, watching the animals and learning about their different characteristics. She was so curious, asking her parents questions and wanted to pet them all",
+                "original": ". Mom and dad were happy to see her so intrigued and enthralled with",
+                "generated": ". When they one of them said \"hello\", Mary waved her hand and",
+                "suffix": " the barn. \n\nAt the end of the day, Mary said goodbye to the animals and thanked the barn, before setting off back home. Mary was"
+              },
+              {
+                "prefix": "Once upon a time, there was a green frog. He hopped around a big pond and liked to dance for fun. One day, the sun was very hot and the frog was so hot that he needed to cool off. So, he danced in the pond to cool down. He kept hopping from side to side and up and down and he felt the cool water against his body",
+                "original": ". The heat from the sun went away and soon he was feeling cold. He",
+                "generated": ". He was so happy other animals came to watch him! \n\nThe",
+                "suffix": " was so happy that he hopped out of the water and kept on dancing. He had so much fun dancing in the sun and he smiled with joy. He kept"
+              },
+              {
+                "prefix": "Once upon a time, there was a young giraffe called Jack. He was very excited because today he was going on a safari. As he was waiting for his friends to join him on the big adventure, he decided to practice his stretching exercises. He lifted his long neck high in the air and stretched it out towards the sky. His legs reached out to the ground and he felt them tugging beneath him. \n\nWhen",
+                "original": " his friends arrived, they were all happily surprised to see how much Jack had stretched",
+                "generated": " he arrived home, his mom and friends were waiting for him. They was told",
+                "suffix": ". Jack was very proud of himself and couldn't wait to see what wonders he might find on the safari.\n\nThe group soon arrived at a small"
+              },
+              {
+                "prefix": "Once upon a time, there was a little boy named Timmy. Timmy had a black cat named Mittens. Mittens was very soft and cuddly. One day, Timmy and Mittens were playing outside when Timmy saw a big tree. He dared Mittens to climb the tree with him. Mittens meowed",
+                "original": " nervously but followed Timmy up the tree. \n\nWhen they got to",
+                "generated": ", and Timmy climbed up.\n\nAfter a while, Timmy started",
+                "suffix": " the top of the tree, Timmy accidentally fell and hurt his arm. His mom took him to the nurse who put a bandage on his arm. Mitt"
+              },
+              {
+                "prefix": "One day, a little boy named Tim went to the park. It was a fair day with a big, bright sun. He saw a small, soft cat. Tim wanted to touch the cat. He walked up to",
+                "original": " the cat and said, \"Hi, cat! Can I touch you?\"\n",
+                "generated": " the cat and said, \"Hi, cat! Can I play with you?\"",
+                "suffix": "\nThe cat looked at Tim and said, \"Yes, you can touch me, but be gentle.\" Tim was happy to meet the cat. He touched the"
+              },
+              {
+                "prefix": "Once upon a time, there was a big lion. He lived in a jungle with his friends. One day, he went to the circus with his friends. He gave his ticket to the lady and went inside the tent. \n\nThe lion saw a man with a big hat and a whip. He was making the animals do tricks. The lion felt",
+                "original": " frightened. He wanted to go home. His friend asked him what was wrong.",
+                "generated": " happy because he loved the circus. \n\nAfter the circus, the man",
+                "suffix": " The lion said, \"I don't like the man with the whip. He makes me roar.\" His friend said, \"Don't worry, we can leave"
+              },
+              {
+                "prefix": "Once upon a time, there was a little girl named Lily. She loved to",
+                "original": " play outside with her dog, a pretty golden retriever named Max. One day",
+                "generated": " play outside in the sunshine. One day, she found a shiny stick and decided",
+                "suffix": ", Lily and Max went on an adventure in the park. \n\nAs they were walking, Lily noticed that Max was sniffing around a lot. \""
+              }
+            ],
+            "suffix_nll_delta": {
+              "mean": 0.6870504632457609,
+              "ci95": 0.02798152207983216,
+              "n": 500
+            }
+          }
+        }
+      },
+      "32": {
+        "n": 500,
+        "methods": {
+          "reference": {
+            "token_acc": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "exact": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "rougeL": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "rouge1": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "mid_nll": {
+              "mean": 1.9245376603603364,
+              "ci95": 0.03430628946016428,
+              "n": 500
+            },
+            "suffix_nll": {
+              "mean": 1.8108733310776373,
+              "ci95": 0.03041904115146456,
+              "n": 500
+            }
+          },
+          "block-prefix-s4": {
+            "token_acc": {
+              "mean": 0.0775625,
+              "ci95": 0.006424349755193449,
+              "n": 500
+            },
+            "exact": {
+              "mean": 0.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "rougeL": {
+              "mean": 0.24790895418055534,
+              "ci95": 0.008281300174597292,
+              "n": 500
+            },
+            "rouge1": {
+              "mean": 0.3290656907864394,
+              "ci95": 0.009979041219111348,
+              "n": 500
+            },
+            "mid_nll": {
+              "mean": 2.915232475372773,
+              "ci95": 0.06318065161404238,
+              "n": 500
+            },
+            "suffix_nll": {
+              "mean": 2.6558623591576853,
+              "ci95": 0.04224604338417781,
+              "n": 500
+            },
+            "sec_per_item": 0.018179101963993163,
+            "examples": [
+              {
+                "prefix": "Once upon a time, there was a shrimp named Sammy. Sammy lived in the ocean with his friends. One day,",
+                "original": " Sammy saw a big wave coming towards him. He was scared! He tried to swim away, but the wave was too strong. It carried him far away from",
+                "generated": " Sammy decided to go on an adventure. He swam through the ocean and saw lots of interesting things. He saw big fish and colorful fish swimming and saw,",
+                "suffix": " his friends.\n\nSammy was very sad and felt alone. He saw an angry crab nearby who looked like he wanted to pinch him. But then,"
+              },
+              {
+                "prefix": "Once upon a time, there was a little girl called Mary. Mary was very enthusiastic and was always happy. One day, Mary's mom and dad set off with her to visit a big barn. When they arrived, Mary was so excited! The barn was tall and big and had lots of animals living in it. Mary saw cows, horses, sheep and chickens all living in the barn. Mary's eyes lit up as she saw all the animals. She was so enthusiastic and couldn't wait to explore. \n\nMary raced around the barn, watching the animals and learning about their different characteristics. She was so curious, asking her parents questions and wanted",
+                "original": " to pet them all. Mom and dad were happy to see her so intrigued and enthralled with the barn. \n\nAt the end of the day",
+                "generated": " to know more. Mom parents and, with the her parents were help, a few set of four of them. all noticed their the animals and Mary felt so",
+                "suffix": ", Mary said goodbye to the animals and thanked the barn, before setting off back home. Mary was so happy, with the memories of the barn in her heart"
+              },
+              {
+                "prefix": "Once upon a time, there was a green frog. He hopped around a big pond and liked to dance for fun. One day, the sun was very hot and the frog was so hot that he",
+                "original": " needed to cool off. So, he danced in the pond to cool down. He kept hopping from side to side and up and down and he felt the cool",
+                "generated": " started to balance. He jumped and in the air, spinning and spinning through. He was so so happy.\n\nBut then, something special happened. He",
+                "suffix": " water against his body. The heat from the sun went away and soon he was feeling cold. He was so happy that he hopped out of the water and kept"
+              },
+              {
+                "prefix": "Once upon a time, there was a young giraffe called Jack. He was very excited because today he was going on a safari. As he was waiting for his friends to join him on the big adventure, he decided to practice his stretching exercises. He",
+                "original": " lifted his long neck high in the air and stretched it out towards the sky. His legs reached out to the ground and he felt them tugging beneath him.",
+                "generated": " practised every day until he got stronger and stronger. \n\nOne, his friends said over to him and \"I just need to get more exercise today",
+                "suffix": " \n\nWhen his friends arrived, they were all happily surprised to see how much Jack had stretched. Jack was very proud of himself and couldn't wait to"
+              },
+              {
+                "prefix": "Once upon a time, there was a little boy named Timmy. Timmy had a black cat named Mittens. Mittens was very soft and cuddly. One day, Timmy and Mittens were playing outside when Timmy saw a big tree",
+                "original": ". He dared Mittens to climb the tree with him. Mittens meowed nervously but followed Timmy up the tree. \n\nWhen they got to",
+                "generated": ". He wanted to climb up the tree to but he was scared scared.\n\nTimmy heard a noise and he looked around. his dog saw him what",
+                "suffix": " the top of the tree, Timmy accidentally fell and hurt his arm. His mom took him to the nurse who put a bandage on his arm. Mitt"
+              },
+              {
+                "prefix": "One day, a little boy named Tim went to the park. It was a fair day with a big, bright sun. He saw a small, soft cat. Tim wanted to touch the cat. He walked up to the cat and said, \"Hi, cat! Can I touch you?\"\n\nThe cat looked at Tim and said, \"Yes, you can touch me, but be gentle.\" Tim was happy to meet the cat. He touched the cat softly, and the cat purred. They became good",
+                "original": " friends.\n\nTim and the cat played in the park all day. They ran, jumped, and laughed together. When it was time to go home,",
+                "generated": " friends.\n\nAfter the sun, Tim went back to the fair. The cat was still played and had fun. They were good at the fair every day",
+                "suffix": " Tim said, \"Bye, cat! I will come back to play with you again.\" The cat waved goodbye, and Tim went home with a big smile"
+              },
+              {
+                "prefix": "Once upon a time, there was a big lion. He lived in a jungle with his friends. One day, he went to the circus with his friends. He gave his ticket to the lady and went inside the tent",
+                "original": ". \n\nThe lion saw a man with a big hat and a whip. He was making the animals do tricks. The lion felt frightened. He wanted",
+                "generated": ". The was was so big that he slipped on the of the bad.\n\nThe lion was scared, but he was to see the circus. He walked",
+                "suffix": " to go home. His friend asked him what was wrong. The lion said, \"I don't like the man with the whip. He makes me roar.\""
+              },
+              {
+                "prefix": "Once upon a time, there was a little girl named Lily. She loved to play outside with her dog, a pretty golden retriever named Max. One day, Lily and Max went on an adventure in the park. \n\nAs they were walking, Lily noticed that Max was sniffing around a lot. \"What are you searching for, Max?\" she asked. Max",
+                "original": " just wagged his tail and continued sniffing. \n\nSuddenly, Max started barking and ran towards a nearby tree. Lily followed him and saw a shiny",
+                "generated": " barked happily licked her face. \n\nSuddenly, they saw a little puppy. was very nosolly and Lily wanted me puppy to play with.",
+                "suffix": " object stuck in the branches. It was a pretty necklace with a heart pendant. \n\nLily was so happy and thanked Max for helping her find"
+              }
+            ],
+            "suffix_nll_delta": {
+              "mean": 0.8449890280800482,
+              "ci95": 0.033214381690110414,
+              "n": 500
+            }
+          }
+        }
+      },
+      "64": {
+        "n": 500,
+        "methods": {
+          "reference": {
+            "token_acc": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "exact": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "rougeL": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "rouge1": {
+              "mean": 1.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "mid_nll": {
+              "mean": 1.8852782359732232,
+              "ci95": 0.02553024679149201,
+              "n": 500
+            },
+            "suffix_nll": {
+              "mean": 1.8232510210929378,
+              "ci95": 0.03265992201370791,
+              "n": 500
+            }
+          },
+          "block-prefix-s4": {
+            "token_acc": {
+              "mean": 0.047375,
+              "ci95": 0.00341228768416131,
+              "n": 500
+            },
+            "exact": {
+              "mean": 0.0,
+              "ci95": 0.0,
+              "n": 500
+            },
+            "rougeL": {
+              "mean": 0.23961100561626222,
+              "ci95": 0.00506132489191333,
+              "n": 500
+            },
+            "rouge1": {
+              "mean": 0.3665733808406678,
+              "ci95": 0.007023971651433232,
+              "n": 500
+            },
+            "mid_nll": {
+              "mean": 2.8712375683965985,
+              "ci95": 0.046651023623179445,
+              "n": 500
+            },
+            "suffix_nll": {
+              "mean": 2.833266642716623,
+              "ci95": 0.04234371235805333,
+              "n": 500
+            },
+            "sec_per_item": 0.023391375659964977,
+            "examples": [
+              {
+                "prefix": "Once upon a time, there was a shrimp named Sammy. Sammy lived in the ocean with his friends. One day, Sammy saw a big wave coming towards him. He was scared! He tried to swim away, but",
+                "original": " the wave was too strong. It carried him far away from his friends.\n\nSammy was very sad and felt alone. He saw an angry crab nearby who looked like he wanted to pinch him. But then, the crab saw that Sammy was just a little shrimp and decided to help him instead. The crab helped",
+                "generated": " the wave came.\n\nSammy's friend, a strong fish named Billy, saw him. \"Hey,, Sammy!! are you going to move to the other side of the ocean?\" Billy asked. Sammy replied, \"Yes, I want to move.\"\n\nSo, Sammy swam up to the",
+                "suffix": " Sammy find his way back to his friends.\n\nSammy was so happy to be back with his friends and he waved his little arms to say thank you"
+              },
+              {
+                "prefix": "Once upon a time, there was a little girl called Mary. Mary was very enthusiastic and was always happy. One day, Mary's mom",
+                "original": " and dad set off with her to visit a big barn. When they arrived, Mary was so excited! The barn was tall and big and had lots of animals living in it. Mary saw cows, horses, sheep and chickens all living in the barn. Mary's eyes lit up as she saw all the animals. She",
+                "generated": "my gave her a special gift. It was a ribbon - with bright and sparkly colors. \n\nMary was so excited to She have the gift. She hugged it to her chest chest. She knew it was special special too. \n\nThen, Mary's mommy said, \u00e2\u20ac\u0153",
+                "suffix": " was so enthusiastic and couldn't wait to explore. \n\nMary raced around the barn, watching the animals and learning about their different characteristics. She was so"
+              },
+              {
+                "prefix": "Once upon a time, there was a green frog. He hopped around a big pond and liked to dance for fun. One day, the sun was very hot and the frog was so hot that he",
+                "original": " needed to cool off. So, he danced in the pond to cool down. He kept hopping from side to side and up and down and he felt the cool water against his body. The heat from the sun went away and soon he was feeling cold. He was so happy that he hopped out of the water and kept",
+                "generated": " had to sit. He sat\n\nBut then, he saw a big tree. He wanted to climb it, so he hopped to his tree and He started to climb up the tree. This time, he made a big knot at the top of the tree.\n\nThe frog was so happy with his knot.",
+                "suffix": " on dancing. He had so much fun dancing in the sun and he smiled with joy. He kept on dancing until his body was tired and he hopped back into"
+              },
+              {
+                "prefix": "Once upon a time, there was a young giraffe called Jack. He was very excited because today",
+                "original": " he was going on a safari. As he was waiting for his friends to join him on the big adventure, he decided to practice his stretching exercises. He lifted his long neck high in the air and stretched it out towards the sky. His legs reached out to the ground and he felt them tugging beneath him.",
+                "generated": " was such a special day. When\n arrived, he to find new and found energy. He. He was jumping and playing having fun.\n\nHe then saw a sign that said, \"\u0153Jack! Can you go and see?\"\u00e2\u20ac\n\nJack followed the sign and soon he arrived at a castle",
+                "suffix": " \n\nWhen his friends arrived, they were all happily surprised to see how much Jack had stretched. Jack was very proud of himself and couldn't wait to"
+              },
+              {
+                "prefix": "Once upon a time, there was a little boy named Timmy. Timmy had a black cat named Mittens. Mittens was very",
+                "original": " soft and cuddly. One day, Timmy and Mittens were playing outside when Timmy saw a big tree. He dared Mittens to climb the tree with him. Mittens meowed nervously but followed Timmy up the tree. \n\nWhen they got to the top of the tree, Timmy",
+                "generated": " happy because loved to play with play. One day, Timmy and Mitt his friends went to the park to play.\n\nWhile they were playing, Timmy saw a boy who fell. Timmy helped him to get up and they played together.. But when Timmy's arm hurt, he saw said it",
+                "suffix": " accidentally fell and hurt his arm. His mom took him to the nurse who put a bandage on his arm. Mittens sat on Timmy's lap and"
+              },
+              {
+                "prefix": "One day, a little boy named Tim went to the park. It was a fair day with a big, bright sun. He saw a small, soft cat. Tim wanted to touch the cat. He walked up to the cat and said",
+                "original": ", \"Hi, cat! Can I touch you?\"\n\nThe cat looked at Tim and said, \"Yes, you can touch me, but be gentle.\" Tim was happy to meet the cat. He touched the cat softly, and the cat purred. They became good friends.\n\nTim and the cat",
+                "generated": ", \"Hi, cat.\n\nThe cat did not say anything back. Tim just looked at the with and said, \"Can I touch you?\" The cat meowed, and Tim, the cat, and the cat played together. They ran then, and they saw a big, red ball. Tim\nTim",
+                "suffix": " played in the park all day. They ran, jumped, and laughed together. When it was time to go home, Tim said, \"Bye, cat"
+              },
+              {
+                "prefix": "Once upon a time, there was a big lion. He lived in a jungle with his friends. One day, he went to the circus with his friends. He gave his ticket to the lady and went inside the tent. \n\nThe lion saw a man with a big hat and a whip",
+                "original": ". He was making the animals do tricks. The lion felt frightened. He wanted to go home. His friend asked him what was wrong. The lion said, \"I don't like the man with the whip. He makes me roar.\" His friend said, \"Don't worry, we can leave now.\" \n",
+                "generated": ". The man was trying to get the lion out of the tent, but lion was too big to fit. The man said, \"Let me help you and get the the lion out of the\n\nHe used the whip to get the lion out. The lion was so happy and said his thanks to the man man",
+                "suffix": "\nThe lion was happy to leave the circus. He gave his ticket to the lady and went back to the jungle. From that day on, the lion never"
+              },
+              {
+                "prefix": "Once upon a time, there was a little girl named Lily. She loved to play outside with her dog, a pretty golden retriever named Max. One day, Lily and Max went on an adventure in the park. \n\nAs they were walking, Lily noticed that Max was sniffing around a lot. \"",
+                "original": "What are you searching for, Max?\" she asked. Max just wagged his tail and continued sniffing. \n\nSuddenly, Max started barking and ran towards a nearby tree. Lily followed him and saw a shiny object stuck in the branches. It was a pretty necklace with a heart pendant. \n\n",
+                "generated": "Max, you look confused!\",\" she said. \n\nSuddenly, a rude boy named and said said, \"No, you're confused too. You're just a little dog.\" \n\nLily didn't want to be threw, so she let Max to for a walk. They had a butterfly and",
+                "suffix": "Lily was so happy and thanked Max for helping her find the necklace. From that day on, Lily and Max went on many more adventures together, always searching"
+              }
+            ],
+            "suffix_nll_delta": {
+              "mean": 1.0100156216236853,
+              "ci95": 0.034727020876292695,
+              "n": 500
+            }
+          }
+        }
+      }
+    }
+  }
+}

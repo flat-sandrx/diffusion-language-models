@@ -1,0 +1,142 @@
+{
+  "task": "speed",
+  "model": "set",
+  "checkpoint": "checkpoints_full/set",
+  "gpu": "NVIDIA L40S",
+  "params": 32051200,
+  "args": {
+    "task": "all",
+    "checkpoint": "checkpoints_full/set",
+    "model": null,
+    "out": "eval_results/set",
+    "results": "eval_results",
+    "stories": "data/TinyStories_validation.parquet",
+    "split": "validation",
+    "pool": 6000,
+    "ext_lm": "gpt2-large",
+    "device": null,
+    "seed": 0,
+    "temperature": 1.0,
+    "top_k": null,
+    "n_ppl": 2000,
+    "ppl_batch": 64,
+    "ppl_repeats": 5,
+    "elbo_repeats": 20,
+    "suffix_lookahead": 16,
+    "tasks": null,
+    "n_gen": 1000,
+    "prompt_len": 16,
+    "new_tokens": 128,
+    "gen_batch": 50,
+    "mauve_seeds": 3,
+    "n_infill": 500,
+    "gaps": [
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "suffix_len": 32,
+    "rerank_k": 16,
+    "speed_batches": [
+      1,
+      16
+    ],
+    "speed_reps": 5
+  },
+  "results": {
+    "prompt_len": 16,
+    "new_tokens": 128,
+    "configs": {
+      "set-seq": {
+        "1": {
+          "latency_s": 0.7563618869753554,
+          "tokens_per_sec": 169.23116064436311,
+          "encoder_calls": 256,
+          "peak_mem_mb": 1620.58154296875,
+          "times": [
+            0.7608694219961762,
+            0.7498125729616731,
+            0.7594816630007699,
+            0.7563618869753554,
+            0.7540567429969087
+          ]
+        },
+        "16": {
+          "latency_s": 0.8153296080417931,
+          "tokens_per_sec": 2511.867568404337,
+          "encoder_calls": 256,
+          "peak_mem_mb": 1689.0498046875,
+          "times": [
+            0.8153296080417931,
+            0.8232496259734035,
+            0.8183336490765214,
+            0.8084376599872485,
+            0.8033271339954808
+          ]
+        }
+      },
+      "set-p1": {
+        "1": {
+          "latency_s": 0.43558706901967525,
+          "tokens_per_sec": 293.8562898298946,
+          "encoder_calls": 128,
+          "peak_mem_mb": 1649.3857421875,
+          "times": [
+            0.4369823200395331,
+            0.4352871610317379,
+            0.43558706901967525,
+            0.43533771706279367,
+            0.43649752298370004
+          ]
+        }
+      },
+      "set-p2": {
+        "1": {
+          "latency_s": 0.2192802729550749,
+          "tokens_per_sec": 583.7278396047237,
+          "encoder_calls": 65,
+          "peak_mem_mb": 1647.208984375,
+          "times": [
+            0.2178330539027229,
+            0.22229182394221425,
+            0.21763260406441987,
+            0.2192802729550749,
+            0.22288705804385245
+          ]
+        }
+      },
+      "set-p4": {
+        "1": {
+          "latency_s": 0.11454057402443141,
+          "tokens_per_sec": 1117.5079319289748,
+          "encoder_calls": 33,
+          "peak_mem_mb": 1648.74462890625,
+          "times": [
+            0.11414183699525893,
+            0.11485414300113916,
+            0.11757489200681448,
+            0.11152433406095952,
+            0.11454057402443141
+          ]
+        }
+      },
+      "set-p8": {
+        "1": {
+          "latency_s": 0.059934159042313695,
+          "tokens_per_sec": 2135.676916891945,
+          "encoder_calls": 19,
+          "peak_mem_mb": 1647.8583984375,
+          "times": [
+            0.06368044205009937,
+            0.059934159042313695,
+            0.05936374398879707,
+            0.05966153007466346,
+            0.0663936190539971
+          ]
+        }
+      }
+    }
+  }
+}

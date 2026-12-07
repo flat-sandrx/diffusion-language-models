@@ -1,0 +1,67 @@
+{
+  "task": "ppl",
+  "model": "set",
+  "checkpoint": "checkpoints_full/set",
+  "gpu": "NVIDIA L40S",
+  "params": 32051200,
+  "args": {
+    "task": "all",
+    "checkpoint": "checkpoints_full/set",
+    "model": null,
+    "out": "eval_results/set",
+    "results": "eval_results",
+    "stories": "data/TinyStories_validation.parquet",
+    "split": "validation",
+    "pool": 6000,
+    "ext_lm": "gpt2-large",
+    "device": null,
+    "seed": 0,
+    "temperature": 1.0,
+    "top_k": null,
+    "n_ppl": 2000,
+    "ppl_batch": 64,
+    "ppl_repeats": 5,
+    "elbo_repeats": 20,
+    "suffix_lookahead": 16,
+    "tasks": null,
+    "n_gen": 1000,
+    "prompt_len": 16,
+    "new_tokens": 128,
+    "gen_batch": 50,
+    "mauve_seeds": 3,
+    "n_infill": 500,
+    "gaps": [
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "suffix_len": 32,
+    "rerank_k": 16,
+    "speed_batches": [
+      1,
+      16
+    ],
+    "speed_reps": 5
+  },
+  "results": {
+    "loss": 1.6936632615313083,
+    "loss_std": 0.0006353924178016256,
+    "perplexity": 5.439370088081601,
+    "repeats": 5,
+    "n_stories": 2000,
+    "n_tokens": 388706,
+    "is_bound": true,
+    "training": {
+      "best_val_loss": 1.708017349243164,
+      "best_val_perplexity": 5.518010337696133,
+      "epochs": 8,
+      "cum_time_sec": 31506.335776353953,
+      "tokens_per_sec": 106161.98962295824,
+      "peak_mem_bytes": 26332070912,
+      "cum_train_tokens": 3332214896,
+      "cum_train_flops": 640808916448051200
+    }
+  }
+}
