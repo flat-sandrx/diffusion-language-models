@@ -15,6 +15,14 @@ dependencies = [
     "transformers>=5.21.0",
 ]
 
+[project.optional-dependencies]
+eval = [
+    "mauve-text>=0.4.0",
+    "rouge-score>=0.1.2",
+    "matplotlib>=3.9",
+    "pandas>=2.2",
+]
+
 [project.scripts]
 set-diffusion = "set_diffusion:main"
 set-diffusion-prompt = "set_diffusion:prompt"

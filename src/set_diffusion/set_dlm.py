@@ -132,6 +132,8 @@ class SetDLM(nn.Module):
         temperature: float = 1.0,
         top_k: int | None = None,
         callback=None,
+        suffix: torch.Tensor | None = None,
+        suffix_lookahead: int | None = None,
     ) -> torch.Tensor:
         """Sliding-window sampling of a single (1, t) prompt, several tokens per step.
 
@@ -144,6 +146,13 @@ class SetDLM(nn.Module):
 
         callback, if given, is called as callback(revealed, queried) before every step and once
         at the end: revealed maps position -> token id, queried lists the window's open positions.
+
+        suffix, if given, is a (1, s) tensor of tokens fixed at the positions right after the
+        max_new_tokens generated ones (infilling). They are revealed up front, so every query
+        attends to them. The result then has t + max_new_tokens + s columns.
+
+        suffix_lookahead, if given, hides each suffix token until it is within that many
+        positions of the first open one (training only revealed tokens a bounded distance ahead).
         """
         if input_ids.size(0) != 1:
             raise ValueError("generate_window supports a single prompt")
@@ -155,11 +164,25 @@ class SetDLM(nn.Module):
         dev = input_ids.device
         revealed = dict(enumerate(input_ids[0].tolist()))
         order = list(revealed)  # positions in the order they were revealed
-        end = input_ids.size(1) + max_new_tokens
+        gap_end = input_ids.size(1) + max_new_tokens  # positions below this are generated
+        hidden: dict[int, int] = {}  # suffix tokens not yet visible (suffix_lookahead)
+        if suffix is not None:
+            if suffix.ndim != 2 or suffix.size(0) != 1:
+                raise ValueError("suffix must have shape (1, s)")
+            tail = {gap_end + i: tok for i, tok in enumerate(suffix[0].tolist())}
+            if suffix_lookahead is None:
+                revealed.update(tail)
+                order.extend(tail)
+            else:
+                hidden = tail
+        end = gap_end + (0 if suffix is None else suffix.size(1))
 
-        while len(revealed) < end:
-            first = next(p for p in range(end) if p not in revealed)
-            queried = [p for p in range(first, min(first + window, end)) if p not in revealed]
+        while any(p not in revealed for p in range(gap_end)):
+            first = next(p for p in range(gap_end) if p not in revealed)
+            for p in [p for p in hidden if p - first < (suffix_lookahead or 0)]:
+                revealed[p] = hidden.pop(p)
+                order.append(p)
+            queried = [p for p in range(first, min(first + window, gap_end)) if p not in revealed]
             if callback is not None:
                 callback(revealed, queried)
             base = max(0, first + window - self.max_pos)
@@ -176,12 +199,14 @@ class SetDLM(nn.Module):
             logits = self._suppress_mask_logit(self(inputs, pos, mask)[0, C:])  # (Q, vocab)
             sampled = sample_logits(logits, temperature, top_k)  # (Q, 1)
             conf = F.softmax(logits, dim=-1).gather(-1, sampled)[:, 0]
-            for i in conf.topk(min(parallel, Q, end - len(revealed))).indices.tolist():
+            n_open = sum(p not in revealed for p in range(gap_end))
+            for i in conf.topk(min(parallel, Q, n_open)).indices.tolist():
                 revealed[queried[i]] = int(sampled[i, 0])
                 order.append(queried[i])
 
         if callback is not None:
             callback(revealed, [])
+        revealed.update(hidden)
         return torch.tensor([[revealed[p] for p in range(end)]], device=dev)
 
     @torch.no_grad()

@@ -225,3 +225,7 @@ __marimo__/
 
 # Model checkpoints
 checkpoints/
+
+# Evaluation: keep metrics, figures and reports; drop big samples and logs
+eval_results*/**/gen_samples.jsonl
+eval_results*/**/*.log
