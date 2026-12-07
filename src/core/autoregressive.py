@@ -19,24 +19,46 @@ from .transformer import (
 
 
 def logits_to_probs(
-    logits: torch.Tensor, temperature: float = 1.0, top_k: int | None = None
+    logits: torch.Tensor,
+    temperature: float = 1.0,
+    top_k: int | None = None,
+    top_p: float | None = None,
 ) -> torch.Tensor:
-    """Softmax over the last dim. temperature 0 is a one-hot argmax; top_k keeps the k largest logits."""
+    """Softmax over the last dim.
+
+    temperature 0 is a one-hot argmax. top_k keeps the k largest logits.
+    top_p is nucleus sampling: keep the smallest high-probability set whose
+    mass reaches top_p, applied after top_k.
+    """
     if temperature == 0:
         return F.one_hot(logits.argmax(dim=-1), logits.size(-1)).to(dtype=logits.dtype)
+    if top_p is not None and not 0.0 < top_p <= 1.0:
+        raise ValueError(f"top_p must be in (0, 1], got {top_p}")
     step_logits = logits / temperature
     if top_k is not None:
         k = min(top_k, step_logits.size(-1))
         threshold = torch.topk(step_logits, k, dim=-1).values[..., -1, None]
         step_logits = step_logits.masked_fill(step_logits < threshold, float("-inf"))
+    if top_p is not None and top_p < 1.0:
+        sorted_logits, sorted_idx = torch.sort(step_logits, descending=True, dim=-1)
+        cumulative = F.softmax(sorted_logits, dim=-1).cumsum(dim=-1)
+        # Drop tokens strictly after the one that crosses top_p, and always keep the mode.
+        drop = cumulative > top_p
+        drop[..., 1:] = drop[..., :-1].clone()
+        drop[..., 0] = False
+        sorted_logits = sorted_logits.masked_fill(drop, float("-inf"))
+        step_logits = torch.empty_like(sorted_logits).scatter_(-1, sorted_idx, sorted_logits)
     return F.softmax(step_logits, dim=-1)
 
 
 def sample_logits(
-    logits: torch.Tensor, temperature: float = 1.0, top_k: int | None = None
+    logits: torch.Tensor,
+    temperature: float = 1.0,
+    top_k: int | None = None,
+    top_p: float | None = None,
 ) -> torch.Tensor:
     """Sample one token id per row of (batch_size, vocab_size) logits; returns (batch_size, 1)."""
-    return torch.multinomial(logits_to_probs(logits, temperature, top_k), num_samples=1)
+    return torch.multinomial(logits_to_probs(logits, temperature, top_k, top_p), num_samples=1)
 
 
 class ARTransformer(nn.Module):
@@ -174,6 +196,7 @@ class ARTransformer(nn.Module):
         max_new_tokens: int = 50,
         temperature: float = 1.0,
         top_k: int | None = None,
+        top_p: float | None = None,
         eos_token_id: int | None = None,
     ) -> torch.Tensor:
         if temperature < 0:
@@ -193,7 +216,7 @@ class ARTransformer(nn.Module):
             if input_ids.shape[1] >= self.max_seq_len:
                 break
 
-            next_id = sample_logits(logits, temperature, top_k)
+            next_id = sample_logits(logits, temperature, top_k, top_p)
 
             input_ids = torch.cat((input_ids, next_id), dim=1)
             if eos_token_id is not None and (next_id == eos_token_id).all():

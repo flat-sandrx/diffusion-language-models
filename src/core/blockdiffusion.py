@@ -463,9 +463,10 @@ class BlockDiffusionTransformer(nn.Module):
         logits: torch.Tensor,
         temperature: float = 1.0,
         top_k: int | None = None,
+        top_p: float | None = None,
     ) -> torch.Tensor:
         """SUBS: zero mask probability; categorical over clean tokens only."""
-        return logits_to_probs(self._suppress_mask_logit(logits), temperature, top_k)
+        return logits_to_probs(self._suppress_mask_logit(logits), temperature, top_k, top_p)
 
     def _predict_block_logits(
         self,
@@ -555,6 +556,7 @@ class BlockDiffusionTransformer(nn.Module):
         start: int,
         temperature: float,
         top_k: int | None,
+        top_p: float | None,
         rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """p(x0 | x) for a block, optionally on a batch-row subset."""
@@ -563,6 +565,7 @@ class BlockDiffusionTransformer(nn.Module):
             self._predict_block_logits(block, start, rows=rows),
             temperature=temperature,
             top_k=top_k,
+            top_p=top_p,
         )
 
     def _sample_block(
@@ -572,6 +575,7 @@ class BlockDiffusionTransformer(nn.Module):
         num_steps: int,
         temperature: float,
         top_k: int | None,
+        top_p: float | None,
         device: torch.device,
     ) -> torch.Tensor:
         """Reverse-denoise one block from all-[MASK] (Alg. 2).
@@ -588,7 +592,7 @@ class BlockDiffusionTransformer(nn.Module):
         )
 
         alphas = torch.linspace(0.0, 1.0, num_steps + 1, device=device)
-        p_x0 = self._block_probs(x, start, temperature, top_k)
+        p_x0 = self._block_probs(x, start, temperature, top_k, top_p)
 
         for i in range(num_steps):
             if not (x == self.mask_token_id).any():
@@ -602,7 +606,7 @@ class BlockDiffusionTransformer(nn.Module):
             if need.any():
                 idx = need.nonzero(as_tuple=True)[0]
                 p_x0 = p_x0.clone()
-                p_x0[idx] = self._block_probs(x, start, temperature, top_k, rows=idx)
+                p_x0[idx] = self._block_probs(x, start, temperature, top_k, top_p, rows=idx)
 
         if (x == self.mask_token_id).any():
             flat = p_x0.reshape(-1, self.vocab_size)
@@ -619,9 +623,14 @@ class BlockDiffusionTransformer(nn.Module):
         num_steps: int = 128,
         temperature: float = 1.0,
         top_k: int | None = None,
+        top_p: float | None = None,
         eos_token_id: int | None = None,
     ) -> torch.Tensor:
-        """Block diffusion sampling (Alg. 2): sample one block at a time."""
+        """Block diffusion sampling (Alg. 2): sample one block at a time.
+
+        top_p restricts p(x0 | x) to the smallest set of clean tokens whose
+        mass reaches top_p (nucleus sampling), then the reverse step is unchanged.
+        """
         if temperature < 0:
             raise ValueError("temperature must be non-negative")
         if num_steps < 1:
@@ -667,6 +676,7 @@ class BlockDiffusionTransformer(nn.Module):
                     num_steps=num_steps,
                     temperature=temperature,
                     top_k=top_k,
+                    top_p=top_p,
                     device=device,
                 )
                 self._append_clean_kv(block, start)
