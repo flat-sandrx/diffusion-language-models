@@ -186,6 +186,78 @@ class SetDLM(nn.Module):
         return torch.tensor([[revealed[p] for p in range(end)]], device=dev)
 
     @torch.no_grad()
+    def infill(
+        self,
+        input_ids: torch.Tensor,
+        mask: torch.Tensor,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+        top_p: float | None = None,
+        parallel: int = 4,
+    ) -> torch.Tensor:
+        """Fill positions where ``mask`` is True, conditioning on every other token.
+
+        Revealed tokens (prefix and suffix) are the content. Each step queries the
+        still-hidden positions in one pass: a query sees the revealed tokens and
+        itself, never the other queries, as in training. The ``parallel`` most
+        confident samples are committed, then the queries are run again.
+        """
+        if input_ids.ndim != 2 or input_ids.size(0) != 1:
+            raise ValueError("infill supports a single sequence of shape (1, L)")
+        if mask.shape != input_ids.shape and mask.shape != (input_ids.size(1),):
+            raise ValueError(
+                f"mask shape {tuple(mask.shape)} must match input_ids {tuple(input_ids.shape)}"
+            )
+        if temperature < 0:
+            raise ValueError("temperature must be non-negative")
+        length = input_ids.size(1)
+        if length > self.max_pos:
+            raise ValueError(f"sequence length {length} exceeds max_pos {self.max_pos}")
+        hidden_mask = mask.view(-1).bool()
+        if not hidden_mask.any():
+            return input_ids
+
+        parallel = max(1, parallel)
+        self.eval()
+        dev = input_ids.device
+        ids = input_ids[0].tolist()
+        hidden = [i for i, flag in enumerate(hidden_mask.tolist()) if flag]
+        revealed = {i: ids[i] for i in range(length) if i not in set(hidden)}
+        # Pinned context is already known, left to right. Newly filled tokens append.
+        order = [i for i in range(length) if i in revealed]
+
+        while hidden:
+            content = list(order)
+            room = self.max_pos - len(content)
+            if room < 1:
+                content = content[-(self.max_pos - 1) :]
+                room = 1
+            queried = hidden[:room]
+            C, Q = len(content), len(queried)
+
+            inputs = torch.tensor(
+                [revealed[p] for p in content] + [self.mask_token_id] * Q, device=dev,
+            )[None]
+            pos = torch.tensor(content + queried, device=dev)[None]
+            attn = torch.zeros(C + Q, C + Q, dtype=torch.bool, device=dev)
+            if C:
+                attn[:C, :C] = torch.tril(torch.ones(C, C, dtype=torch.bool, device=dev))
+                attn[C:, :C] = True
+            attn[C:, C:] = torch.eye(Q, dtype=torch.bool, device=dev)
+
+            logits = self._suppress_mask_logit(self(inputs, pos, attn)[0, C:])
+            sampled = sample_logits(logits, temperature, top_k, top_p)
+            conf = F.softmax(logits, dim=-1).gather(-1, sampled)[:, 0]
+            keep = conf.topk(min(parallel, Q)).indices.tolist()
+            for i in keep:
+                pos_i = queried[i]
+                revealed[pos_i] = int(sampled[i, 0])
+                order.append(pos_i)
+                hidden.remove(pos_i)
+
+        return torch.tensor([[revealed[p] for p in range(length)]], device=dev)
+
+    @torch.no_grad()
     def generate(
         self,
         input_ids: torch.Tensor,
@@ -212,11 +284,15 @@ class SetDLM(nn.Module):
         self.encoder.init_cache(input_ids.size(0), self.max_pos, device=input_ids.device,
                                 dtype=self.emb.weight.dtype)
         try:
-            return self._generate_cached(input_ids, max_new_tokens, temperature, top_k, top_p, callback)
+            return self._generate_cached(
+                input_ids, max_new_tokens, temperature, top_k, top_p, eos_token_id, callback,
+            )
         finally:
             self.encoder.release_cache()
 
-    def _generate_cached(self, input_ids, max_new_tokens, temperature, top_k, top_p=None, callback=None):
+    def _generate_cached(
+        self, input_ids, max_new_tokens, temperature, top_k, top_p=None, eos_token_id=None, callback=None,
+    ):
         L, B, dev = self.max_pos, input_ids.size(0), input_ids.device
         cached_start = 0
         for _ in range(max_new_tokens):

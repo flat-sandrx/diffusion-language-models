@@ -3,11 +3,11 @@
 #   qsub -v MODEL=ar    scripts/pbs_train.sh
 #   qsub -v MODEL=block scripts/pbs_train.sh
 #   qsub -v MODEL=set   scripts/pbs_train.sh
-# Extra train.py flags can go in EXTRA, e.g. -v MODEL=ar,EXTRA="--epochs 5".
+# Extra train flags can go in EXTRA, e.g. -v MODEL=ar,EXTRA="--epochs 5".
 #PBS -N dlm_train
 #PBS -q gpu
 #PBS -l walltime=6:00:00
-#PBS -l select=1:ncpus=4:ngpus=1:gpu_cap=sm_89:mem=16gb:scratch_local=20gb
+#PBS -l select=1:ncpus=4:ngpus=1:gpu_cap=sm_80:gpu_mem=40gb:mem=16gb:scratch_local=20gb
 #PBS -m ae
 
 set -eo pipefail
@@ -15,17 +15,20 @@ set -eo pipefail
 REPO=${PBS_O_WORKDIR}
 RESULTS=${REPO}/checkpoints/${MODEL}
 
-# always copy results out of scratch, even if the job is killed at the walltime
-trap 'mkdir -p "${RESULTS}"; cp -r "${SCRATCHDIR}/out/." "${RESULTS}/" || true; clean_scratch 2>/dev/null || rm -rf "${SCRATCHDIR:?}"/*' EXIT
+# clean scratch on exit; metrics/checkpoint/log are written under REPO
+trap 'clean_scratch 2>/dev/null || rm -rf "${SCRATCHDIR:?}"/*' EXIT
 
 # the environment lives in the shared home (built once with `uv sync`); data is copied to fast scratch
-mkdir -p "${SCRATCHDIR}/out"
+mkdir -p "${RESULTS}"
 cp -r "${REPO}/data/tinystories" "${SCRATCHDIR}/data"
 cd "${REPO}"
 export PATH="${PBS_O_HOME:-$HOME}/.local/bin:$PATH"
+export PYTHONPATH="${REPO}/src${PYTHONPATH:+:$PYTHONPATH}"
 nvidia-smi -L || true
 
-uv run --frozen python src/train.py --model "${MODEL}" --data "${SCRATCHDIR}/data" \
-    --out "${SCRATCHDIR}/out" --workers 4 \
-    --amp --batch-size 64 --lr 3e-4 --epochs 90 --steps-per-epoch 500 \
-    --d-model 640 --heads 10 --layers 10 ${EXTRA:-}
+uv run --frozen python -m train --model "${MODEL}" --data "${SCRATCHDIR}/data" \
+    --out "${RESULTS}" --workers 4 \
+    --amp --batch-size 64 --lr 3e-4 --epochs 20 --steps-per-epoch 1000 \
+    --val-batches 100 --seq-len 512 --tokenizer "gpt2" \
+    --d-model 256 --heads 8 --layers 8 ${EXTRA:-} \
+    2>&1 | tee "${RESULTS}/train.log"

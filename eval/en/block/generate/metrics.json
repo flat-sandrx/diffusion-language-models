@@ -1,0 +1,11 @@
+{
+  "task": "generate",
+  "n": 256,
+  "scorer": "openai-community/gpt2-large",
+  "mauve_model": "gpt2-large",
+  "gen_perplexity": 439.11569663882256,
+  "unigram_entropy": 8.520570554726445,
+  "distinct_2": 0.48831878097292925,
+  "mauve": 0.8352078163090362,
+  "model": "block"
+}

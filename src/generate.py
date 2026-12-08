@@ -1,4 +1,4 @@
-"""Sample text from a checkpoint written by train.py (ar, block or set).
+"""Sample text from a checkpoint written by the train module (ar, block or set).
 
     python src/generate.py --model set --prompt "Once upon a time" --tokens 100
 """
@@ -6,12 +6,11 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
 import torch
 
-from train import build_model, load_tokenizer
+from core.model_loader import load_checkpoint
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -29,17 +28,11 @@ def main(argv: list[str] | None = None) -> None:
     a = ap.parse_args(argv)
 
     ckpt = Path(a.checkpoint or f"checkpoints/{a.model}")
-    cfg = json.loads((ckpt / "config.json").read_text())
-    # Checkpoints saved before weight tying have separate embedding and head matrices.
-    cfg.setdefault("weight_tying", False)
-    tok = load_tokenizer(cfg.get("tokenizer", "gpt2"))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if a.seed is not None:
         torch.manual_seed(a.seed)
 
-    model, _ = build_model(argparse.Namespace(**{**cfg, "model": a.model}), tok)
-    model.load_state_dict(torch.load(ckpt / "model.pt", map_location=device, weights_only=True))
-    model.to(device).eval()
+    model, tok, _ = load_checkpoint(ckpt, a.model, device)
 
     ids = tok(a.prompt, return_tensors="pt")["input_ids"].repeat(a.samples, 1).to(device)
     kwargs = dict(max_new_tokens=a.tokens, temperature=a.temperature, top_k=a.top_k, top_p=a.top_p)

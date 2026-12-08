@@ -577,19 +577,32 @@ class BlockDiffusionTransformer(nn.Module):
         top_k: int | None,
         top_p: float | None,
         device: torch.device,
+        initial: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Reverse-denoise one block from all-[MASK] (Alg. 2).
+        """Reverse-denoise one block (Alg. 2).
+
+        ``initial``, when given, is a (batch, block_size) block. Tokens that
+        are not [MASK] stay fixed, so a partially observed block can be filled.
+        Without it the block starts as all [MASK].
 
         The denoiser has no time input and unmasked tokens stay fixed, so
         p(x0 | x) is cached until that row changes and still contains [MASK]
         (MDLM / Ou et al. efficient ancestral sampling).
         """
-        x = torch.full(
-            (batch_size, self.block_size),
-            self.mask_token_id,
-            dtype=torch.long,
-            device=device,
-        )
+        if initial is None:
+            x = torch.full(
+                (batch_size, self.block_size),
+                self.mask_token_id,
+                dtype=torch.long,
+                device=device,
+            )
+        else:
+            if initial.shape != (batch_size, self.block_size):
+                raise ValueError(
+                    f"initial block must have shape {(batch_size, self.block_size)}, "
+                    f"got {tuple(initial.shape)}"
+                )
+            x = initial.to(device=device)
 
         alphas = torch.linspace(0.0, 1.0, num_steps + 1, device=device)
         p_x0 = self._block_probs(x, start, temperature, top_k, top_p)
@@ -686,4 +699,76 @@ class BlockDiffusionTransformer(nn.Module):
         finally:
             self.encoder.release_cache()
 
+        return out
+
+    @torch.no_grad()
+    def infill(
+        self,
+        input_ids: torch.Tensor,
+        mask: torch.Tensor,
+        num_steps: int = 128,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+        top_p: float | None = None,
+    ) -> torch.Tensor:
+        """Fill positions where ``mask`` is True, inside a single block.
+
+        Tokens in earlier blocks are cached as clean context. Tokens in later
+        blocks are copied to the output and never attended, because attention
+        is block-causal. A mask that is True in more than one block raises.
+        """
+        if temperature < 0:
+            raise ValueError("temperature must be non-negative")
+        if num_steps < 1:
+            raise ValueError("num_steps must be >= 1")
+        if input_ids.ndim != 2:
+            raise ValueError("input_ids must have shape (batch, seq)")
+        if mask.shape != input_ids.shape:
+            raise ValueError(
+                f"mask shape {tuple(mask.shape)} must match input_ids {tuple(input_ids.shape)}"
+            )
+        hidden = mask.bool()
+        if not hidden.any():
+            return input_ids
+
+        self._check_seq_len(input_ids.shape[1])
+        positions = hidden.nonzero(as_tuple=False)
+        block_ids = torch.unique(positions[:, 1] // self.block_size)
+        if block_ids.numel() != 1:
+            raise ValueError(
+                "masked positions must lie in a single block; "
+                "block-causal attention cannot infill across blocks"
+            )
+
+        self.eval()
+        batch_size, device = input_ids.shape[0], input_ids.device
+        start = int(block_ids[0].item()) * self.block_size
+        end = start + self.block_size
+        block = input_ids[:, start:end].clone()
+        block = torch.where(hidden[:, start:end], self.mask_token_id, block)
+
+        self.encoder.init_cache(
+            batch_size,
+            self.max_seq_len,
+            device=device,
+            dtype=self.tok_emb.weight.dtype,
+        )
+        try:
+            for prefix in range(0, start, self.block_size):
+                self._append_clean_kv(input_ids[:, prefix : prefix + self.block_size], prefix)
+            filled = self._sample_block(
+                batch_size,
+                start,
+                num_steps=num_steps,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                device=device,
+                initial=block,
+            )
+        finally:
+            self.encoder.release_cache()
+
+        out = input_ids.clone()
+        out[:, start:end] = filled
         return out

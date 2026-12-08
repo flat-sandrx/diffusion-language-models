@@ -9,20 +9,14 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from core.training import ModelSaver, Trainer
+from train.trainer import ModelSaver, Trainer
 from set_diffusion.set_diffusion import get_wk
 from set_diffusion.set_dlm import SetDLM
 from core.tokenizer import (
     DEFAULT_HF_NAME,
     DEFAULT_HUFFMAN_VOCAB,
     TOKENIZER_KINDS,
-    decode_text,
-    encode_text,
-    get_tokenizer,
-    initialize_tokenizer,
-    load_tokenizer,
-    save_tokenizer,
-    tokenizer_config,
+    Tokenizer,
 )
 
 CHECKPOINT_DIR = "checkpoints/set_diffusion"
@@ -63,10 +57,9 @@ def train(path: str = "tinyshakespear.txt", L: int = 64, w: float | None = None,
           tokenizer: str = "letter", hf_name: str = DEFAULT_HF_NAME,
           huffman_vocab: int = DEFAULT_HUFFMAN_VOCAB):
     text = open(path).read()
-    initialize_tokenizer({"type": tokenizer, "name": hf_name, "vocab": huffman_vocab}, text)
-    # read the globals AFTER initialization
-    _, _, vocab_size, mask_id, pad_id = get_tokenizer()
-    data = encode_text(text)
+    tok = Tokenizer.from_config({"type": tokenizer, "name": hf_name, "vocab": huffman_vocab}, text)
+    vocab_size, mask_id, pad_id = tok.vocab_size, tok.mask_id, tok.pad_id
+    data = tok.encode_text(text)
 
     # w and k not given explicitly come from get_wk(L, S, Nov)
     if w is None or k is None:
@@ -97,11 +90,11 @@ def train(path: str = "tinyshakespear.txt", L: int = 64, w: float | None = None,
         json.dumps({"vocab_size": vocab_size, "d": d, "h": h, "n_layers": n_layers, "max_pos": L,
                     "pad_token_id": pad_id, "mask_token_id": mask_id, "norm_first": True,
                     "weight_tying": model.weight_tying,
-                    "tokenizer": tokenizer_config(),
+                    "tokenizer": tok.config(),
                     # mean letters per token on the training text, for the prompt display
                     "avg_token_len": len(text) / len(data)})
     )
-    save_tokenizer(str(ckpt / "tokenizer.pt"))
+    tok.save(str(ckpt / "tokenizer.pt"))
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.98), weight_decay=1e-5)
     trainer = Trainer(opt, None, device, max_grad_norm=1.0)
@@ -174,8 +167,8 @@ def prompt(argv: list[str] | None = None) -> None:
     ckpt = Path(args.checkpoint)
     config = json.loads((ckpt / "config.json").read_text())
     if "model" in config:
-        # checkpoint from src/train.py: GPT-2 tokens, hyperparameters under other names
-        load_tokenizer("", {"type": "hf", "name": "gpt2"})
+        # checkpoint from the train module: GPT-2 tokens, hyperparameters under other names
+        tok = Tokenizer.load("", {"type": "hf", "name": "gpt2"})
         S = config.get("S") or 4
         default_window = config.get("nov") or 2 * S
         avg_token_len = 4.0  # GPT-2 tokens are about 4 letters on English text
@@ -193,9 +186,9 @@ def prompt(argv: list[str] | None = None) -> None:
         }
     else:
         # checkpoints saved before the choice existed have no entry: they used letters
-        load_tokenizer(str(ckpt / "tokenizer.pt"), config.pop("tokenizer", None))
+        tok = Tokenizer.load(str(ckpt / "tokenizer.pt"), config.pop("tokenizer", None))
         avg_token_len = config.pop("avg_token_len", 1.0)
-        # separate matrices, same as the train.py checkpoints above
+        # separate matrices, same as the train-module checkpoints above
         config.setdefault("weight_tying", False)
         S, default_window = 4, 8
     window = args.window or default_window
@@ -206,7 +199,7 @@ def prompt(argv: list[str] | None = None) -> None:
     model.to(device)
 
     try:
-        ids = encode_text(args.text)
+        ids = tok.encode_text(args.text)
     except KeyError as e:
         ap.error(f"letter {e} was not in the training text")
     live = _LiveText(sys.stdout) if sys.stdout.isatty() else None
@@ -216,12 +209,12 @@ def prompt(argv: list[str] | None = None) -> None:
         # text so far, with # at every position of the window that is still open;
         # positions after the window are not shown
         last = max(max(revealed), max(queried, default=-1))
-        live.draw("".join(decode_text(torch.tensor([revealed[p]])) if p in revealed else mask
+        live.draw("".join(tok.decode_text(torch.tensor([revealed[p]])) if p in revealed else mask
                           for p in range(last + 1)))
 
     out = model.generate_window(ids[None].to(device), args.tokens, window, parallel,
                                 args.temperature, args.top_k, callback=show if live else None)
-    final = decode_text(out[0].cpu())
+    final = tok.decode_text(out[0].cpu())
     if live:
         live.draw(final)
         live.close()

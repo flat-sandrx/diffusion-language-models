@@ -1,40 +1,44 @@
-"""Tokenize TinyStories once with the GPT-2 tokenizer into flat uint16 token streams.
+"""Tokenize a text dataset once into a flat uint16 token stream.
 
-Stories are concatenated, each followed by an EOS token. All models then train on random
-fixed-length windows of the same stream (see train.py), so they see identical data.
+Documents are concatenated, each followed by an EOS token. All models then train on random
+fixed-length windows of the same stream (see the train module), so they see identical data.
 
-    python src/prepare_data.py --out data/tinystories
+    python src/prepare_data.py --dataset roneneldan/TinyStories --out data/tinystories
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 from pathlib import Path
 
 import numpy as np
-from datasets import load_dataset
-from transformers import AutoTokenizer
 
-from core.tokenizer import ensure_special_tokens
+from core.data import load_hf_dataset
+from core.tokenizer import load_hf_tokenizer
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--dataset", default="roneneldan/TinyStories",
+                    help="Hugging Face dataset id; loaded from dataset/<name> when present, "
+                         "otherwise downloaded and saved there")
     ap.add_argument("--out", default="data/tinystories")
     ap.add_argument("--tokenizer", default="gpt2")
     ap.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
     a = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 
-    tok = ensure_special_tokens(AutoTokenizer.from_pretrained(a.tokenizer))
+    tok = load_hf_tokenizer(a.tokenizer)
     eos = tok.eos_token_id
     vocab = len(tok)
     assert vocab < 2**16, "uint16 storage needs vocab < 65536"
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    ds = load_dataset("roneneldan/TinyStories")
+    ds = load_hf_dataset(a.dataset)
 
     def encode(batch):
         ids = tok(batch["text"], add_special_tokens=False)["input_ids"]
