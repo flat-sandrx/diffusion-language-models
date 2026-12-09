@@ -1,0 +1,58 @@
+#!/bin/bash
+# Evaluate only the TinyStories block checkpoint, with a decode block size.
+# AR and set are not run. Results go to eval/en_block_bs<N>, not eval/en.
+# Submit from the repo root on the cluster:
+#   qsub -v BLOCK_SIZE=1 scripts/pbs_eval_block.sh
+#   qsub -v BLOCK_SIZE=16,EXTRA="--n 64" scripts/pbs_eval_block.sh
+#PBS -N dlm_eval_block
+#PBS -q gpu
+#PBS -l walltime=04:00:00
+#PBS -l select=1:ncpus=4:ngpus=1:gpu_cap=sm_80:gpu_mem=40gb:mem=16gb:scratch_local=20gb
+#PBS -m ae
+
+set -eo pipefail
+: "${BLOCK_SIZE:?set BLOCK_SIZE (qsub -v BLOCK_SIZE=1)}"
+REPO=${PBS_O_WORKDIR}
+OUT=${REPO}/eval/en_block_bs${BLOCK_SIZE}
+DATASET=roneneldan/TinyStories
+NAME=${DATASET##*/}
+DATA_SRC="${REPO}/dataset/${NAME}"
+DATA_DST="${SCRATCHDIR}/dataset/${NAME}"
+CHECKPOINT=${REPO}/checkpoints/block
+
+save_dataset() {
+  if [[ ! -f "${DATA_SRC}/dataset_dict.json" && -f "${DATA_DST}/dataset_dict.json" ]]; then
+    mkdir -p "${REPO}/dataset"
+    cp -r "${DATA_DST}" "${DATA_SRC}"
+  fi
+}
+trap 'save_dataset; clean_scratch 2>/dev/null || rm -rf "${SCRATCHDIR:?}"/*' EXIT
+
+mkdir -p "${OUT}" "${SCRATCHDIR}/dataset"
+if [[ ! -f "${CHECKPOINT}/model.pt" || ! -f "${CHECKPOINT}/config.json" ]]; then
+  echo "missing checkpoint ${CHECKPOINT} (model.pt and config.json)" >&2
+  exit 1
+fi
+if [[ -f "${DATA_SRC}/dataset_dict.json" ]]; then
+  cp -r "${DATA_SRC}" "${DATA_DST}"
+else
+  echo "no local HF save at ${DATA_SRC}; eval will download to dataset/${NAME}" >&2
+fi
+
+# cwd is scratch, so load_hf_dataset reads dataset/<name> from the scratch copy
+cd "${SCRATCHDIR}"
+export PATH="${PBS_O_HOME:-$HOME}/.local/bin:$PATH"
+export PYTHONPATH="${REPO}/src${PYTHONPATH:+:$PYTHONPATH}"
+nvidia-smi -L || true
+
+uv run --project "${REPO}" --frozen python -m eval run \
+    --task both --language en \
+    --dataset "${DATASET}" --val-split validation --n 1024 \
+    --tokens 128 --prompt-tokens 32 --span-frac 0.2 \
+    --temperature 1.0 --num-steps 10 --block-size "${BLOCK_SIZE}" --seed 0 --batch-size 32 \
+    --scorer openai-community/gpt2-large --mauve-model gpt2-large \
+    --model block --checkpoint "${CHECKPOINT}" \
+    --out "${OUT}" ${EXTRA:-} \
+    2>&1 | tee "${OUT}/eval.log"
+uv run --project "${REPO}" --frozen python -m eval summarize "${OUT}" \
+    2>&1 | tee -a "${OUT}/eval.log"

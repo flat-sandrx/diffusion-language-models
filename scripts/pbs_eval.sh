@@ -3,7 +3,6 @@
 # Held-out stories come from dataset/TinyStories, copied to scratch for the job.
 # Submit from the repo root on the cluster:
 #   qsub scripts/pbs_eval.sh
-#   qsub -v BLOCK_SIZE=1 scripts/pbs_eval.sh
 #   qsub -v EXTRA="--n 64" scripts/pbs_eval.sh
 #PBS -N dlm_eval
 #PBS -q gpu
@@ -14,11 +13,6 @@
 set -eo pipefail
 REPO=${PBS_O_WORKDIR}
 OUT=${REPO}/eval/en
-# BLOCK_SIZE overrides only block diffusion decoding. Results land in eval/en_bs<N>
-# so the run at the trained block size stays in eval/en.
-if [[ -n "${BLOCK_SIZE:-}" ]]; then
-  OUT=${OUT}_bs${BLOCK_SIZE}
-fi
 DATASET=roneneldan/TinyStories
 NAME=${DATASET##*/}
 DATA_SRC="${REPO}/dataset/${NAME}"
@@ -57,7 +51,7 @@ uv run --project "${REPO}" --frozen python -m eval run \
     --task both --language en \
     --dataset "${DATASET}" --val-split validation --n 1024 \
     --tokens 128 --prompt-tokens 32 --span-frac 0.2 \
-    --temperature 1.0 --num-steps 10 ${BLOCK_SIZE:+--block-size "${BLOCK_SIZE}"} --seed 0 --batch-size 32 \
+    --temperature 1.0 --num-steps 10 --seed 0 --batch-size 32 \
     --scorer openai-community/gpt2-large --mauve-model gpt2-large \
     --checkpoints "${CHECKPOINTS}" \
     --out "${OUT}" ${EXTRA:-} \
