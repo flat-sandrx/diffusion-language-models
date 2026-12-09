@@ -465,8 +465,27 @@ class BlockDiffusionTransformer(nn.Module):
         top_k: int | None = None,
         top_p: float | None = None,
     ) -> torch.Tensor:
-        """SUBS: zero mask probability; categorical over clean tokens only."""
-        return logits_to_probs(self._suppress_mask_logit(logits), temperature, top_k, top_p)
+        """SUBS: categorical over content tokens. [MASK] and pad are not samples."""
+        logits = self._suppress_mask_logit(logits)
+        logits = logits.masked_fill(
+            torch.arange(logits.size(-1), device=logits.device) == self.pad_token_id,
+            float("-inf"),
+        )
+        return logits_to_probs(logits, temperature, top_k, top_p)
+
+    def _sampling_alphas(self, num_steps: int, device: torch.device) -> torch.Tensor:
+        """Survival rates for one reverse chain, ending at a clean block.
+
+        The uniform schedule trains on mask rates in ``[noise_beta, noise_omega]``,
+        so the chain starts at the noisiest trained survival rate ``1 - noise_omega``
+        rather than at a fully masked block. The continuous schedule does reach
+        alpha = 0, and keeps that start.
+        """
+        if self.noise_schedule_kind == "uniform":
+            start = 1.0 - self.noise_omega
+        else:
+            start = 0.0
+        return torch.linspace(start, 1.0, num_steps + 1, device=device)
 
     def _predict_block_logits(
         self,
@@ -587,7 +606,8 @@ class BlockDiffusionTransformer(nn.Module):
 
         The denoiser has no time input and unmasked tokens stay fixed, so
         p(x0 | x) is cached until that row changes and still contains [MASK]
-        (MDLM / Ou et al. efficient ancestral sampling).
+        (MDLM / Ou et al. efficient ancestral sampling). Alphas follow
+        :meth:`_sampling_alphas`.
         """
         if initial is None:
             x = torch.full(
@@ -604,7 +624,7 @@ class BlockDiffusionTransformer(nn.Module):
                 )
             x = initial.to(device=device)
 
-        alphas = torch.linspace(0.0, 1.0, num_steps + 1, device=device)
+        alphas = self._sampling_alphas(num_steps, device)
         p_x0 = self._block_probs(x, start, temperature, top_k, top_p)
 
         for i in range(num_steps):
@@ -643,6 +663,10 @@ class BlockDiffusionTransformer(nn.Module):
 
         top_p restricts p(x0 | x) to the smallest set of clean tokens whose
         mass reaches top_p (nucleus sampling), then the reverse step is unchanged.
+
+        A prompt whose length is not a multiple of ``block_size`` keeps those
+        trailing tokens fixed and denoises the rest of that block. Pad ids are
+        not inserted: the model never saw them as context in training.
         """
         if temperature < 0:
             raise ValueError("temperature must be non-negative")
@@ -652,23 +676,22 @@ class BlockDiffusionTransformer(nn.Module):
             raise ValueError("max_new_tokens must be non-negative")
         if input_ids.ndim != 2:
             raise ValueError("input_ids must have shape (batch, seq)")
+        if input_ids.shape[1] > self.max_seq_len:
+            raise ValueError(
+                f"prompt length {input_ids.shape[1]} exceeds max_seq_len {self.max_seq_len}"
+            )
 
         self.eval()
 
         batch_size, device = input_ids.shape[0], input_ids.device
-        out = input_ids
-        rem = out.shape[1] % self.block_size
-        if rem:
-            out = F.pad(out, (0, self.block_size - rem), value=self.pad_token_id)
-        if out.shape[1] > self.max_seq_len:
-            raise ValueError(
-                f"prompt length {out.shape[1]} exceeds max_seq_len {self.max_seq_len}"
-            )
+        prompt = input_ids
+        prompt_len = prompt.shape[1]
+        aligned = (prompt_len // self.block_size) * self.block_size
 
-        num_new_blocks = min(
-            (max_new_tokens + self.block_size - 1) // self.block_size,
-            (self.max_seq_len - out.shape[1]) // self.block_size,
-        )
+        def hit_eos(tokens: torch.Tensor) -> bool:
+            if eos_token_id is None or tokens.numel() == 0:
+                return False
+            return bool((tokens == eos_token_id).any(dim=-1).all())
 
         self.encoder.init_cache(
             batch_size,
@@ -677,11 +700,36 @@ class BlockDiffusionTransformer(nn.Module):
             dtype=self.tok_emb.weight.dtype,
         )
         try:
-            # Cache clean KV for the prompt
-            for start in range(0, out.shape[1], self.block_size):
-                self._append_clean_kv(out[:, start : start + self.block_size], start)
+            for start in range(0, aligned, self.block_size):
+                self._append_clean_kv(prompt[:, start : start + self.block_size], start)
 
-            for _ in range(num_new_blocks):
+            out = prompt
+            if max_new_tokens == 0:
+                return out
+
+            if aligned < prompt_len:
+                start = aligned
+                initial = prompt.new_full((batch_size, self.block_size), self.mask_token_id)
+                initial[:, : prompt_len - aligned] = prompt[:, aligned:]
+                block = self._sample_block(
+                    batch_size,
+                    start,
+                    num_steps=num_steps,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    device=device,
+                    initial=initial,
+                )
+                self._append_clean_kv(block, start)
+                out = torch.cat((prompt, block[:, prompt_len - aligned :]), dim=1)
+                if hit_eos(block[:, prompt_len - aligned :]):
+                    return out[:, : prompt_len + max_new_tokens]
+
+            while (
+                out.shape[1] - prompt_len < max_new_tokens
+                and out.shape[1] + self.block_size <= self.max_seq_len
+            ):
                 start = out.shape[1]
                 block = self._sample_block(
                     batch_size,
@@ -694,12 +742,12 @@ class BlockDiffusionTransformer(nn.Module):
                 )
                 self._append_clean_kv(block, start)
                 out = torch.cat((out, block), dim=1)
-                if eos_token_id is not None and (block == eos_token_id).any(dim=-1).all():
+                if hit_eos(block):
                     break
         finally:
             self.encoder.release_cache()
 
-        return out
+        return out[:, : prompt_len + max_new_tokens]
 
     @torch.no_grad()
     def infill(
