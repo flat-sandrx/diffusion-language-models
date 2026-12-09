@@ -46,6 +46,7 @@ def main() -> None:
         return {"ids": ids, "n": [len(x) for x in ids]}
 
     meta = {
+        "dataset": a.dataset,
         "tokenizer": a.tokenizer,
         "vocab_size": vocab,
         "eos_id": eos,

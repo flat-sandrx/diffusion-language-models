@@ -22,11 +22,12 @@ import numpy as np
 import torch
 from transformers import get_cosine_schedule_with_warmup
 
-from core.data import load_stream_tokenizer
+from core.data import load_stream_meta, load_stream_tokenizer
 from core.model_loader import build_model
 from core.tokenizer import load_hf_tokenizer
 from train.data import Loaders
 from train.trainer import ModelSaver, Trainer
+
 
 log = logging.getLogger(__name__)
 
@@ -96,7 +97,11 @@ class Train:
             and (data / "val.bin").is_file()
         )
         if token_stream:
-            tok, a.tokenizer = load_stream_tokenizer(data, a.tokenizer)
+            meta = load_stream_meta(data)
+            tok, a.tokenizer = load_stream_tokenizer(data, a.tokenizer, meta=meta)
+            # Hub id from prepare_data; wins over the CLI default when present.
+            if meta.get("dataset"):
+                a.dataset = meta["dataset"]
         else:
             tok = load_hf_tokenizer(a.tokenizer)
 

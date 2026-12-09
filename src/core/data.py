@@ -71,19 +71,30 @@ def prepend_context(batch: dict[str, Any]) -> dict[str, list[str]]:
     return {"text": texts}
 
 
-def load_stream_tokenizer(data: Path, tokenizer: str):
+def load_stream_meta(data: Path) -> dict:
+    """Load ``meta.json`` written next to a token stream."""
+    meta_path = Path(data) / "meta.json"
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"token stream {data} is missing meta.json")
+    return json.loads(meta_path.read_text())
+
+
+def load_stream_tokenizer(
+    data: Path,
+    tokenizer: str,
+    meta: dict | None = None,
+):
     """Tokenizer that wrote the token stream. Returns ``(tokenizer, resolved name)``.
 
     Ids in the bins are that tokenizer's ids. ``tokenizer`` is the name the
     caller asked for; ``meta.json`` wins when it records a different one.
+    Pass ``meta`` when the caller already loaded it.
     """
-    meta_path = Path(data) / "meta.json"
-    if not meta_path.is_file():
-        raise FileNotFoundError(f"token stream {data} is missing meta.json")
-    meta = json.loads(meta_path.read_text())
+    if meta is None:
+        meta = load_stream_meta(data)
     name = meta.get("tokenizer", tokenizer)
     if name != tokenizer:
-        log.info("using tokenizer %s from %s", name, meta_path)
+        log.info("using tokenizer %s from %s/meta.json", name, data)
     tok = load_hf_tokenizer(name)
     vocab = meta.get("vocab_size")
     if vocab is not None and vocab != len(tok):
