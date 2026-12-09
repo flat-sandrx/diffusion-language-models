@@ -49,9 +49,9 @@ nvidia-smi -L || true
 
 uv run --project "${REPO}" --frozen python -m eval run \
     --task both --language en \
-    --dataset "${DATASET}" --val-split validation --n 256 \
+    --dataset "${DATASET}" --val-split validation --n 1024 \
     --tokens 128 --prompt-tokens 32 --span-frac 0.2 \
-    --temperature 1.0 --num-steps 32 --seed 0 --batch-size 8 \
+    --temperature 1.0 --num-steps 10 --seed 0 --batch-size 32 \
     --scorer openai-community/gpt2-large --mauve-model gpt2-large \
     --checkpoints "${CHECKPOINTS}" \
     --out "${OUT}" ${EXTRA:-} \
