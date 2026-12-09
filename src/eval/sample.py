@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections import defaultdict
 
 import torch
@@ -62,7 +63,8 @@ class Sampler:
             for start in range(0, len(group), batch_size):
                 batch = group[start : start + batch_size]
                 prompts = torch.tensor([row[0] for row in batch], device=self.device)
-                out = self.generate_batch(prompts, tokens, eos_id)
+                out, elapsed = self.timed(lambda: self.generate_batch(prompts, tokens, eos_id))
+                share = elapsed / len(batch)
                 for row, (prompt_ids, reference_ids) in zip(out, batch):
                     pred_ids = self.continuation(row, len(prompt_ids), pad_id, eos_id, tokens)
                     records.append({
@@ -72,6 +74,7 @@ class Sampler:
                         "prediction": self.decode(pred_ids),
                         "reference": self.decode(reference_ids),
                         "prediction_ids": pred_ids,
+                        "seconds": share,
                     })
         log.info("%s generate: %d samples", self.name, len(records))
         return records
@@ -91,7 +94,7 @@ class Sampler:
                 continue
             start, end, restricted = span
             prefix, gold, suffix = ids[:start], ids[start:end], ids[end:]
-            pred = self.fill(prefix, gold, suffix)
+            pred, elapsed = self.timed(lambda: self.fill(prefix, gold, suffix))
             records.append({
                 "task": "infill",
                 "model": self.name,
@@ -102,6 +105,7 @@ class Sampler:
                 "document": self.decode(prefix + pred + suffix),
                 "restricted": restricted,
                 "prediction_ids": pred,
+                "seconds": elapsed,
             })
         if not records:
             raise ValueError("no document was long enough to infill")
@@ -110,6 +114,16 @@ class Sampler:
             self.name, len(records), sum(r["restricted"] for r in records),
         )
         return records
+
+    def timed(self, call):
+        """Wall time of one model call, after the device has finished the work."""
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        started = time.perf_counter()
+        result = call()
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        return result, time.perf_counter() - started
 
     def decode(self, ids: list[int]) -> str:
         return self.tok.decode(ids, skip_special_tokens=True)

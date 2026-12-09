@@ -201,17 +201,20 @@ class Evaluation:
         for path in files:
             row = json.loads(path.read_text())
             rel = path.parent.relative_to(root)
+            speed = row.get("tokens_per_sec")
+            rate = f"\ttokens_per_sec={speed:.1f}" if speed is not None else ""
             if row["task"] == "generate":
                 print(
                     f"{rel}\tgen_perplexity={row['gen_perplexity']:.3f}\t"
                     f"unigram_entropy={row['unigram_entropy']:.3f}\t"
-                    f"distinct_2={row['distinct_2']:.3f}\tmauve={row['mauve']:.3f}\tn={row['n']}"
+                    f"distinct_2={row['distinct_2']:.3f}\tmauve={row['mauve']:.3f}"
+                    f"{rate}\tn={row['n']}"
                 )
             else:
                 print(
                     f"{rel}\tchrf={row['chrf']:.3f}\tbertscore_f1={row['bertscore_f1']:.3f}\t"
                     f"doc_perplexity={row['doc_perplexity']:.3f}\t"
-                    f"n_restricted={row.get('n_restricted', 0)}\tn={row['n']}"
+                    f"n_restricted={row.get('n_restricted', 0)}{rate}\tn={row['n']}"
                 )
 
     @staticmethod

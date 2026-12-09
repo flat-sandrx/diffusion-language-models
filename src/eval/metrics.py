@@ -62,6 +62,7 @@ class Metrics:
             "unigram_entropy": self.unigram_entropy(sequences),
             "distinct_2": self.distinct_2(sequences),
             "mauve": self.mauve(predictions, references),
+            "tokens_per_sec": self.tokens_per_sec(rows),
         }
 
     def score_infill(self, rows: list[dict]) -> dict:
@@ -79,7 +80,19 @@ class Metrics:
             "chrf": self.chrf(predictions, references),
             "bertscore_f1": self.bertscore(predictions, references),
             "doc_perplexity": self.perplexity(documents),
+            "tokens_per_sec": self.tokens_per_sec(rows),
         }
+
+    @staticmethod
+    def tokens_per_sec(rows: list[dict]) -> float | None:
+        """Generated tokens per second of model time. None when samples were not timed."""
+        if any(row.get("seconds") is None for row in rows):
+            return None
+        seconds = sum(float(row["seconds"]) for row in rows)
+        if seconds <= 0:
+            return None
+        tokens = sum(len(row.get("prediction_ids") or []) for row in rows)
+        return tokens / seconds
 
     def perplexity(self, texts: list[str]) -> float:
         """Mean perplexity of ``texts`` under the frozen causal LM."""
