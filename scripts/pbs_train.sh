@@ -1,7 +1,7 @@
 #!/bin/bash
 # Train one model on TinyStories as a PBS job. Submit from the repo root on the cluster:
 #   qsub -v MODEL=ar    scripts/pbs_train.sh
-#   qsub -v MODEL=block scripts/pbs_train.sh
+#   qsub -v MODEL=block scripts/pbs_train.sh   # block_size 16
 #   qsub -v MODEL=set   scripts/pbs_train.sh
 # Extra train flags can go in EXTRA, e.g. -v MODEL=ar,EXTRA="--epochs 5".
 #PBS -N dlm_train
@@ -26,9 +26,14 @@ export PATH="${PBS_O_HOME:-$HOME}/.local/bin:$PATH"
 export PYTHONPATH="${REPO}/src${PYTHONPATH:+:$PYTHONPATH}"
 nvidia-smi -L || true
 
+BLOCK_ARGS=()
+if [[ "${MODEL}" == "block" ]]; then
+  BLOCK_ARGS=(--block-size 16)
+fi
+
 uv run --frozen python -m train --model "${MODEL}" --data "${SCRATCHDIR}/data" \
     --out "${RESULTS}" --workers 4 \
     --amp --batch-size 64 --lr 3e-4 --epochs 20 --steps-per-epoch 1000 \
     --val-batches 100 --seq-len 512 --tokenizer "gpt2" \
-    --d-model 256 --heads 8 --layers 8 ${EXTRA:-} \
+    --d-model 256 --heads 8 --layers 8 "${BLOCK_ARGS[@]}" ${EXTRA:-} \
     2>&1 | tee "${RESULTS}/train.log"

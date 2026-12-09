@@ -6,7 +6,7 @@
 #   qsub -v EXTRA="--n 64" scripts/pbs_eval_lecarnet.sh
 #PBS -N dlm_eval_fr
 #PBS -q gpu
-#PBS -l walltime=12:00:00
+#PBS -l walltime=04:00:00
 #PBS -l select=1:ncpus=4:ngpus=1:gpu_cap=sm_80:gpu_mem=40gb:mem=16gb:scratch_local=20gb
 #PBS -m ae
 
