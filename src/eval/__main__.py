@@ -44,6 +44,10 @@ class Evaluation:
         common.add_argument("--top-k", type=int, default=None)
         common.add_argument("--top-p", type=float, default=None)
         common.add_argument("--num-steps", type=int, default=10, help="block diffusion denoising steps")
+        common.add_argument(
+            "--block-size", type=int, default=None,
+            help="block diffusion tokens denoised together; default is the trained size. 1 is next-token generation",
+        )
         common.add_argument("--seed", type=int, default=0)
         common.add_argument("--batch-size", type=int, default=8, help="continuation batch; prompts are grouped by length")
         common.add_argument("--scorer", default=None, help="causal LM for perplexity; overrides the language preset")
@@ -154,6 +158,7 @@ class Evaluation:
                 top_k=self.args.top_k,
                 top_p=self.args.top_p,
                 num_steps=self.args.num_steps,
+                block_size=self.args.block_size,
             )
             for task in self.tasks():
                 if task == "generate":

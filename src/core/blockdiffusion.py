@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
@@ -597,29 +598,33 @@ class BlockDiffusionTransformer(nn.Module):
         top_p: float | None,
         device: torch.device,
         initial: torch.Tensor | None = None,
+        block_size: int | None = None,
     ) -> torch.Tensor:
         """Reverse-denoise one block (Alg. 2).
 
         ``initial``, when given, is a (batch, block_size) block. Tokens that
         are not [MASK] stay fixed, so a partially observed block can be filled.
-        Without it the block starts as all [MASK].
+        Without it the block starts as all [MASK]. ``block_size`` defaults to
+        the size the model was trained with.
 
         The denoiser has no time input and unmasked tokens stay fixed, so
         p(x0 | x) is cached until that row changes and still contains [MASK]
         (MDLM / Ou et al. efficient ancestral sampling). Alphas follow
         :meth:`_sampling_alphas`.
         """
+        if block_size is None:
+            block_size = self.block_size
         if initial is None:
             x = torch.full(
-                (batch_size, self.block_size),
+                (batch_size, block_size),
                 self.mask_token_id,
                 dtype=torch.long,
                 device=device,
             )
         else:
-            if initial.shape != (batch_size, self.block_size):
+            if initial.shape != (batch_size, block_size):
                 raise ValueError(
-                    f"initial block must have shape {(batch_size, self.block_size)}, "
+                    f"initial block must have shape {(batch_size, block_size)}, "
                     f"got {tuple(initial.shape)}"
                 )
             x = initial.to(device=device)
@@ -658,11 +663,15 @@ class BlockDiffusionTransformer(nn.Module):
         top_k: int | None = None,
         top_p: float | None = None,
         eos_token_id: int | None = None,
+        block_size: int | None = None,
     ) -> torch.Tensor:
         """Block diffusion sampling (Alg. 2): sample one block at a time.
 
         top_p restricts p(x0 | x) to the smallest set of clean tokens whose
         mass reaches top_p (nucleus sampling), then the reverse step is unchanged.
+
+        ``block_size`` is the number of tokens denoised together. It defaults to
+        the training block size. A different value changes only this call.
 
         A prompt whose length is not a multiple of ``block_size`` keeps those
         trailing tokens fixed and denoises the rest of that block. Pad ids are
@@ -676,6 +685,20 @@ class BlockDiffusionTransformer(nn.Module):
             raise ValueError("max_new_tokens must be non-negative")
         if input_ids.ndim != 2:
             raise ValueError("input_ids must have shape (batch, seq)")
+        if block_size is None:
+            block_size = self.block_size
+        if block_size < 1:
+            raise ValueError(f"block_size must be >= 1, got {block_size}")
+        if block_size > self.max_seq_len:
+            raise ValueError(
+                f"block_size {block_size} exceeds max_seq_len {self.max_seq_len}"
+            )
+        if block_size != self.block_size:
+            warnings.warn(
+                f"generating with block_size {block_size}; "
+                f"the model was trained with block_size {self.block_size}",
+                stacklevel=2,
+            )
         if input_ids.shape[1] > self.max_seq_len:
             raise ValueError(
                 f"prompt length {input_ids.shape[1]} exceeds max_seq_len {self.max_seq_len}"
@@ -686,7 +709,7 @@ class BlockDiffusionTransformer(nn.Module):
         batch_size, device = input_ids.shape[0], input_ids.device
         prompt = input_ids
         prompt_len = prompt.shape[1]
-        aligned = (prompt_len // self.block_size) * self.block_size
+        aligned = (prompt_len // block_size) * block_size
 
         def hit_eos(tokens: torch.Tensor) -> bool:
             if eos_token_id is None or tokens.numel() == 0:
@@ -700,16 +723,21 @@ class BlockDiffusionTransformer(nn.Module):
             dtype=self.tok_emb.weight.dtype,
         )
         try:
-            for start in range(0, aligned, self.block_size):
-                self._append_clean_kv(prompt[:, start : start + self.block_size], start)
+            for start in range(0, aligned, block_size):
+                self._append_clean_kv(prompt[:, start : start + block_size], start)
 
             out = prompt
             if max_new_tokens == 0:
                 return out
 
             if aligned < prompt_len:
+                if aligned + block_size > self.max_seq_len:
+                    raise ValueError(
+                        f"block_size {block_size} does not fit after position {aligned} "
+                        f"(max_seq_len {self.max_seq_len})"
+                    )
                 start = aligned
-                initial = prompt.new_full((batch_size, self.block_size), self.mask_token_id)
+                initial = prompt.new_full((batch_size, block_size), self.mask_token_id)
                 initial[:, : prompt_len - aligned] = prompt[:, aligned:]
                 block = self._sample_block(
                     batch_size,
@@ -720,6 +748,7 @@ class BlockDiffusionTransformer(nn.Module):
                     top_p=top_p,
                     device=device,
                     initial=initial,
+                    block_size=block_size,
                 )
                 self._append_clean_kv(block, start)
                 out = torch.cat((prompt, block[:, prompt_len - aligned :]), dim=1)
@@ -728,7 +757,7 @@ class BlockDiffusionTransformer(nn.Module):
 
             while (
                 out.shape[1] - prompt_len < max_new_tokens
-                and out.shape[1] + self.block_size <= self.max_seq_len
+                and out.shape[1] + block_size <= self.max_seq_len
             ):
                 start = out.shape[1]
                 block = self._sample_block(
@@ -739,6 +768,7 @@ class BlockDiffusionTransformer(nn.Module):
                     top_k=top_k,
                     top_p=top_p,
                     device=device,
+                    block_size=block_size,
                 )
                 self._append_clean_kv(block, start)
                 out = torch.cat((out, block), dim=1)
