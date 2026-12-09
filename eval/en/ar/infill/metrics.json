@@ -1,11 +1,12 @@
 {
   "task": "infill",
-  "n": 256,
+  "n": 1024,
   "n_restricted": 0,
   "scorer": "openai-community/gpt2-large",
   "bertscore_model": "xlm-roberta-base",
-  "chrf": 28.42600765088042,
-  "bertscore_f1": 0.8785354769788682,
-  "doc_perplexity": 8.8093245588243,
+  "chrf": 27.080126098176272,
+  "bertscore_f1": 0.8741066640941426,
+  "doc_perplexity": 10.564735984429717,
+  "tokens_per_sec": 361.3241839425252,
   "model": "ar"
 }

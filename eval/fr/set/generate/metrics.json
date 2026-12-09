@@ -1,0 +1,12 @@
+{
+  "task": "generate",
+  "n": 1024,
+  "scorer": "lightonai/pagnol-large",
+  "mauve_model": "camembert-base",
+  "gen_perplexity": 34.414509277790785,
+  "unigram_entropy": 8.80213513132192,
+  "distinct_2": 0.25032052527293214,
+  "mauve": 0.9247773724844404,
+  "tokens_per_sec": 3408.6949687968126,
+  "model": "set"
+}
