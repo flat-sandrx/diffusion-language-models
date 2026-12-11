@@ -22,7 +22,12 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--top-k", type=int, default=None)
     ap.add_argument("--top-p", type=float, default=None, help="nucleus threshold; keep the smallest token set with this much mass")
-    ap.add_argument("--num-steps", type=int, default=10, help="block diffusion: denoising steps per block")
+    ap.add_argument(
+        "--num-steps",
+        type=int,
+        default=10,
+        help="block diffusion: first-hitting steps per block; each step unmasks one token",
+    )
     ap.add_argument("--samples", type=int, default=1)
     ap.add_argument("--seed", type=int, default=None)
     a = ap.parse_args(argv)

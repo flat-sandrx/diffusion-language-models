@@ -230,6 +230,33 @@ def bd3_full_attention_mask(
     return full
 
 
+def _sample_categorical(categorical_probs: torch.Tensor) -> torch.Tensor:
+    """Gumbel-max categorical sample: ``argmax(p / -log U)`` in float64."""
+    probs = categorical_probs.to(dtype=torch.float64)
+    gumbel_norm = 1e-10 - (torch.rand_like(probs) + 1e-10).log()
+    return (probs / gumbel_norm).argmax(dim=-1)
+
+
+def _nucleus_sample(p_x0: torch.Tensor, top_p: float | None) -> torch.Tensor:
+    """Nucleus sampling on ``p(x0 | x)``.
+
+    Keep tokens while their cumulative mass is at most ``top_p``. The mode
+    stays, so the token that crosses ``top_p`` is dropped, then the kept
+    mass is renormalized. None or 1 leaves the distribution unchanged.
+    """
+    if top_p is None or top_p == 1.0:
+        return p_x0
+    if not 0.0 < top_p < 1.0:
+        raise ValueError(f"top_p must be in (0, 1], got {top_p}")
+    sorted_probs, sorted_indices = p_x0.sort(dim=-1, descending=True)
+    cum_probs = sorted_probs.cumsum(dim=-1)
+    nucleus_mask = (cum_probs <= top_p).clone()
+    nucleus_mask[..., 0] = True
+    kept = sorted_probs * nucleus_mask.to(dtype=sorted_probs.dtype)
+    filtered = torch.zeros_like(p_x0).scatter_(-1, sorted_indices, kept)
+    return filtered / filtered.sum(dim=-1, keepdim=True)
+
+
 class BlockDiffusionTransformer(nn.Module):
     """Block Diffusion Transformer."""
 
@@ -466,27 +493,17 @@ class BlockDiffusionTransformer(nn.Module):
         top_k: int | None = None,
         top_p: float | None = None,
     ) -> torch.Tensor:
-        """SUBS: categorical over content tokens. [MASK] and pad are not samples."""
+        """SUBS parameterization over content tokens. [MASK] and pad are excluded.
+
+        Temperature and top-k scale the logits, then :func:`_nucleus_sample`.
+        """
         logits = self._suppress_mask_logit(logits)
         logits = logits.masked_fill(
             torch.arange(logits.size(-1), device=logits.device) == self.pad_token_id,
             float("-inf"),
         )
-        return logits_to_probs(logits, temperature, top_k, top_p)
-
-    def _sampling_alphas(self, num_steps: int, device: torch.device) -> torch.Tensor:
-        """Survival rates for one reverse chain, ending at a clean block.
-
-        The uniform schedule trains on mask rates in ``[noise_beta, noise_omega]``,
-        so the chain starts at the noisiest trained survival rate ``1 - noise_omega``
-        rather than at a fully masked block. The continuous schedule does reach
-        alpha = 0, and keeps that start.
-        """
-        if self.noise_schedule_kind == "uniform":
-            start = 1.0 - self.noise_omega
-        else:
-            start = 0.0
-        return torch.linspace(start, 1.0, num_steps + 1, device=device)
+        probs = logits_to_probs(logits, temperature, top_k, top_p=None)
+        return _nucleus_sample(probs, top_p)
 
     def _predict_block_logits(
         self,
@@ -536,39 +553,28 @@ class BlockDiffusionTransformer(nn.Module):
             qk_encoder=self.pos_emb.encode_qk,
         )
 
-    def _absorbing_reverse_step(
-        self,
-        x_t: torch.Tensor,
-        p_x0: torch.Tensor,
-        alpha_t: float,
-        alpha_s: float,
-        *,
-        eps: float = 1e-6,
-    ) -> torch.Tensor:
-        """One absorbing reverse step; unmasked tokens are copied through."""
-        if not 0.0 <= alpha_t <= 1.0:
-            raise ValueError(f"alpha_t must be in [0, 1], got {alpha_t}")
-        if not 0.0 <= alpha_s <= 1.0:
-            raise ValueError(f"alpha_s must be in [0, 1], got {alpha_s}")
-        if alpha_s < alpha_t:
-            raise ValueError(
-                f"require alpha_s >= alpha_t for a reverse step, got "
-                f"alpha_t={alpha_t}, alpha_s={alpha_s}"
-            )
+    def _first_hitting_update(self, x: torch.Tensor, p_x0: torch.Tensor) -> torch.Tensor:
+        """First-hitting update: unmask one position per row.
 
-        move_t = 1.0 - alpha_t
-        move_s = 1.0 - alpha_s
-        if move_t <= eps:
-            return x_t
-
-        mask_prob = move_s / move_t
-        q_xs = p_x0 * (1.0 - mask_prob)
-        q_xs = q_xs.clone()
-        q_xs[:, :, self.mask_token_id] = mask_prob
-
-        flat = q_xs.reshape(-1, self.vocab_size)
-        x_s = torch.multinomial(flat.clamp_min(0.0), num_samples=1).view_as(x_t)
-        return torch.where(x_t != self.mask_token_id, x_t, x_s)
+        Draw a clean token at every position from ``p_x0``, then write one
+        uniformly chosen masked index. Tokens that are not [MASK] stay fixed.
+        Each row picks its own index, so mask counts may differ in the batch.
+        """
+        proposal = _sample_categorical(p_x0)
+        masked = x == self.mask_token_id
+        counts = masked.sum(dim=-1)
+        active = counts > 0
+        if not bool(active.any()):
+            return x
+        weights = masked.to(dtype=torch.float32)
+        if not bool(active.all()):
+            weights = weights.clone()
+            weights[~active] = 0
+            weights[~active, 0] = 1
+        chosen = torch.multinomial(weights, num_samples=1)
+        pick = torch.zeros_like(masked).scatter_(1, chosen, True)
+        pick = pick & active.unsqueeze(1)
+        return torch.where(pick, proposal, x)
 
     def _block_probs(
         self,
@@ -600,17 +606,15 @@ class BlockDiffusionTransformer(nn.Module):
         initial: torch.Tensor | None = None,
         block_size: int | None = None,
     ) -> torch.Tensor:
-        """Reverse-denoise one block (Alg. 2).
+        """First-hitting sampler for one block: one masked position per step.
 
-        ``initial``, when given, is a (batch, block_size) block. Tokens that
-        are not [MASK] stay fixed, so a partially observed block can be filled.
-        Without it the block starts as all [MASK]. ``block_size`` defaults to
-        the size the model was trained with.
+        ``initial`` is a ``(batch, block_size)`` block whose non-mask tokens
+        stay fixed. Without it the block starts as all [MASK]. ``block_size``
+        defaults to the trained size.
 
-        The denoiser has no time input and unmasked tokens stay fixed, so
-        p(x0 | x) is cached until that row changes and still contains [MASK]
-        (MDLM / Ou et al. efficient ancestral sampling). Alphas follow
-        :meth:`_sampling_alphas`.
+        ``p(x0 | x)`` is cached until that row changes and still contains
+        [MASK]. The loop stops when the block is clean or ``num_steps`` writes
+        are done. Any mask left over is returned as [MASK].
         """
         if block_size is None:
             block_size = self.block_size
@@ -629,15 +633,12 @@ class BlockDiffusionTransformer(nn.Module):
                 )
             x = initial.to(device=device)
 
-        alphas = self._sampling_alphas(num_steps, device)
         p_x0 = self._block_probs(x, start, temperature, top_k, top_p)
 
-        for i in range(num_steps):
+        for _ in range(num_steps):
             if not (x == self.mask_token_id).any():
                 break
-            alpha_t = float(alphas[i].item())
-            alpha_s = float(alphas[i + 1].item())
-            x_next = self._absorbing_reverse_step(x, p_x0, alpha_t, alpha_s)
+            x_next = self._first_hitting_update(x, p_x0)
             changed = (x_next != x).any(dim=-1)
             x = x_next
             need = changed & (x == self.mask_token_id).any(dim=-1)
@@ -645,11 +646,6 @@ class BlockDiffusionTransformer(nn.Module):
                 idx = need.nonzero(as_tuple=True)[0]
                 p_x0 = p_x0.clone()
                 p_x0[idx] = self._block_probs(x, start, temperature, top_k, top_p, rows=idx)
-
-        if (x == self.mask_token_id).any():
-            flat = p_x0.reshape(-1, self.vocab_size)
-            x0 = torch.multinomial(flat.clamp_min(0.0), num_samples=1).view_as(x)
-            x = torch.where(x == self.mask_token_id, x0, x)
 
         return x
 
@@ -665,17 +661,19 @@ class BlockDiffusionTransformer(nn.Module):
         eos_token_id: int | None = None,
         block_size: int | None = None,
     ) -> torch.Tensor:
-        """Block diffusion sampling (Alg. 2): sample one block at a time.
+        """First-hitting block diffusion sampling, one block at a time.
 
-        top_p restricts p(x0 | x) to the smallest set of clean tokens whose
-        mass reaches top_p (nucleus sampling), then the reverse step is unchanged.
+        Each step draws ``p(x0 | x)`` and writes one masked position. The
+        block stops once it is clean. ``num_steps`` caps those writes, so it
+        must cover every masked token or [MASK] remains.
 
-        ``block_size`` is the number of tokens denoised together. It defaults to
-        the training block size. A different value changes only this call.
+        Nucleus sampling (``top_p``) keeps tokens while cumulative mass is at
+        most ``top_p``, always keeps the mode, and drops the crossing token.
+        Temperature and ``top_k`` scale the logits before that filter.
 
-        A prompt whose length is not a multiple of ``block_size`` keeps those
-        trailing tokens fixed and denoises the rest of that block. Pad ids are
-        not inserted: the model never saw them as context in training.
+        ``block_size`` defaults to the trained size and applies only to this
+        call. A prompt that does not fill its last block keeps those tokens
+        fixed and denoises the rest. No pad ids are inserted.
         """
         if temperature < 0:
             raise ValueError("temperature must be non-negative")

@@ -43,7 +43,12 @@ class Evaluation:
         common.add_argument("--temperature", type=float, default=1.0)
         common.add_argument("--top-k", type=int, default=None)
         common.add_argument("--top-p", type=float, default=None)
-        common.add_argument("--num-steps", type=int, default=10, help="block diffusion denoising steps")
+        common.add_argument(
+            "--num-steps",
+            type=int,
+            default=10,
+            help="block diffusion first-hitting steps per block; each step unmasks one token",
+        )
         common.add_argument(
             "--block-size", type=int, default=None,
             help="block diffusion tokens denoised together; default is the trained size. 1 is next-token generation",
