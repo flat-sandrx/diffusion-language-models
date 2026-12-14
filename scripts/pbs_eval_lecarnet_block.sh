@@ -2,8 +2,8 @@
 # Evaluate only the LeCarnet block checkpoint, with a decode block size.
 # AR and set are not run. Results go to eval/fr_block_bs<N>, not eval/fr.
 # Submit from the repo root on the cluster:
-#   qsub -v BLOCK_SIZE=1 scripts/pbs_eval_lecarnet_block.sh
-#   qsub -v BLOCK_SIZE=16,EXTRA="--n 64" scripts/pbs_eval_lecarnet_block.sh
+#   qsub -v BLOCK_SIZE=1,CHECKPOINT=checkpoints_lecarnet/block scripts/pbs_eval_lecarnet_block.sh
+#   qsub -v BLOCK_SIZE=16,CHECKPOINT=checkpoints_lecarnet/block,EXTRA="--n 64" scripts/pbs_eval_lecarnet_block.sh
 #PBS -N dlm_eval_fr_block
 #PBS -q gpu
 #PBS -l walltime=04:00:00
@@ -11,14 +11,15 @@
 #PBS -m ae
 
 set -eo pipefail
-: "${BLOCK_SIZE:?set BLOCK_SIZE (qsub -v BLOCK_SIZE=1)}"
+: "${BLOCK_SIZE:?set BLOCK_SIZE (qsub -v BLOCK_SIZE=1,CHECKPOINT=checkpoints_lecarnet/block)}"
+: "${CHECKPOINT:?set CHECKPOINT (qsub -v BLOCK_SIZE=1,CHECKPOINT=checkpoints_lecarnet/block)}"
 REPO=${PBS_O_WORKDIR}
 OUT=${REPO}/eval/fr_block_bs${BLOCK_SIZE}
 DATASET=MaxLSB/LeCarnet
 NAME=${DATASET##*/}
 DATA_SRC="${REPO}/dataset/${NAME}"
 DATA_DST="${SCRATCHDIR}/dataset/${NAME}"
-CHECKPOINT=${REPO}/checkpoints_lecarnet/block
+CHECKPOINT=${REPO}/${CHECKPOINT}
 
 save_dataset() {
   if [[ ! -f "${DATA_SRC}/dataset_dict.json" && -f "${DATA_DST}/dataset_dict.json" ]]; then
