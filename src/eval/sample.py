@@ -66,7 +66,6 @@ class Sampler:
                 batch = group[start : start + batch_size]
                 prompts = torch.tensor([row[0] for row in batch], device=self.device)
                 out, elapsed = self.timed(lambda: self.generate_batch(prompts, tokens, eos_id))
-                share = elapsed / len(batch)
                 for row, (prompt_ids, reference_ids) in zip(out, batch):
                     pred_ids = self.continuation(row, len(prompt_ids), pad_id, eos_id, tokens)
                     records.append({
@@ -76,7 +75,7 @@ class Sampler:
                         "prediction": self.decode(pred_ids),
                         "reference": self.decode(reference_ids),
                         "prediction_ids": pred_ids,
-                        "seconds": share,
+                        "seconds": elapsed,
                     })
         log.info("%s generate: %d samples", self.name, len(records))
         return records
