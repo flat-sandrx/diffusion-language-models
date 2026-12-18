@@ -1,4 +1,4 @@
-"""Sample text from a checkpoint written by train.py (ar, block or set).
+"""Sample text from a checkpoint written by the train module (ar, block or set).
 
     python src/generate.py --model set --prompt "Once upon a time" --tokens 100
 """
@@ -6,12 +6,11 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
 import torch
 
-from train import build_model, load_tokenizer
+from core.model_loader import load_checkpoint
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -23,32 +22,53 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--top-k", type=int, default=None)
     ap.add_argument("--top-p", type=float, default=None, help="nucleus threshold; keep the smallest token set with this much mass")
-    ap.add_argument("--num-steps", type=int, default=10, help="block diffusion: denoising steps per block")
+    ap.add_argument(
+        "--num-steps",
+        type=int,
+        default=10,
+        help="block diffusion: first-hitting steps per block; each step unmasks one token",
+    )
+    ap.add_argument(
+        "--block-size",
+        type=int,
+        default=None,
+        help="block diffusion tokens denoised together; default is the trained size",
+    )
+    ap.add_argument(
+        "--window",
+        type=int,
+        default=None,
+        help="set diffusion positions predicted together; default is the trained lookahead",
+    )
+    ap.add_argument(
+        "--parallel",
+        type=int,
+        default=None,
+        help="set diffusion tokens kept per step; default is the trained S",
+    )
     ap.add_argument("--samples", type=int, default=1)
     ap.add_argument("--seed", type=int, default=None)
     a = ap.parse_args(argv)
 
     ckpt = Path(a.checkpoint or f"checkpoints/{a.model}")
-    cfg = json.loads((ckpt / "config.json").read_text())
-    # Checkpoints saved before weight tying have separate embedding and head matrices.
-    cfg.setdefault("weight_tying", False)
-    tok = load_tokenizer(cfg.get("tokenizer", "gpt2"))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if a.seed is not None:
         torch.manual_seed(a.seed)
 
-    model, _ = build_model(argparse.Namespace(**{**cfg, "model": a.model}), tok)
-    model.load_state_dict(torch.load(ckpt / "model.pt", map_location=device, weights_only=True))
-    model.to(device).eval()
+    model, tok, _ = load_checkpoint(ckpt, a.model, device)
 
     ids = tok(a.prompt, return_tensors="pt")["input_ids"].repeat(a.samples, 1).to(device)
     kwargs = dict(max_new_tokens=a.tokens, temperature=a.temperature, top_k=a.top_k, top_p=a.top_p)
     if a.model == "ar":
         out = model.generate(ids, eos_token_id=tok.eos_token_id, **kwargs)
     elif a.model == "block":
-        out = model.generate(ids, eos_token_id=tok.eos_token_id, num_steps=a.num_steps, **kwargs)
+        out = model.generate(
+            ids, eos_token_id=tok.eos_token_id, num_steps=a.num_steps, block_size=a.block_size, **kwargs,
+        )
     else:
-        out = model.generate(ids, eos_token_id=tok.eos_token_id, **kwargs)
+        out = model.generate(
+            ids, eos_token_id=tok.eos_token_id, window=a.window, parallel=a.parallel, **kwargs,
+        )
 
     for row in out.cpu():
         print(tok.decode(row, skip_special_tokens=True))

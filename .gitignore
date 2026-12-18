@@ -8,6 +8,7 @@ __pycache__/
 
 # Voluminous
 data
+dataset
 
 # Distribution / packaging
 .Python

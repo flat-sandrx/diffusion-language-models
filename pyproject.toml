@@ -8,8 +8,12 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
+    "bert-score>=0.3.13",
     "datasets>=5.1.0",
+    "evaluate>=0.4.6",
+    "mauve-text>=0.4.0",
     "numpy>=2.5.4",
+    "sacrebleu>=2.6.0",
     "torch>=2.14.1",
     "tqdm>=4.70.1",
     "transformers>=5.21.0",
