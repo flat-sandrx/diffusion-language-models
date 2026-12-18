@@ -3,10 +3,10 @@
   "n": 1024,
   "scorer": "lightonai/pagnol-large",
   "mauve_model": "camembert-base",
-  "gen_perplexity": 30.567270068451762,
-  "unigram_entropy": 8.827752929208797,
-  "distinct_2": 0.24893193701127442,
-  "mauve": 0.9240436167016928,
-  "tokens_per_sec": 4790.294117252822,
+  "gen_perplexity": 31.19016119558364,
+  "unigram_entropy": 8.835788442473032,
+  "distinct_2": 0.2503484226655681,
+  "mauve": 0.9249213887046892,
+  "tokens_per_sec": 225.09886615709001,
   "model": "ar"
 }

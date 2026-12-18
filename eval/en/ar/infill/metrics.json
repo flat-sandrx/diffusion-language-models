@@ -4,9 +4,9 @@
   "n_restricted": 0,
   "scorer": "openai-community/gpt2-large",
   "bertscore_model": "xlm-roberta-base",
-  "chrf": 27.080126098176272,
-  "bertscore_f1": 0.8741066640941426,
-  "doc_perplexity": 10.564735984429717,
-  "tokens_per_sec": 361.3241839425252,
+  "chrf": 26.678690737486182,
+  "bertscore_f1": 0.8728366128634661,
+  "doc_perplexity": 10.682763395830989,
+  "tokens_per_sec": 223.11936065457226,
   "model": "ar"
 }

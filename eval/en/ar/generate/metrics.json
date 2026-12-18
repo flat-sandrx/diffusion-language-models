@@ -3,10 +3,10 @@
   "n": 1024,
   "scorer": "openai-community/gpt2-large",
   "mauve_model": "gpt2-large",
-  "gen_perplexity": 24.11053222784898,
-  "unigram_entropy": 8.521827468897003,
-  "distinct_2": 0.28097007813988945,
-  "mauve": 0.9358072529652226,
-  "tokens_per_sec": 5946.674265202531,
+  "gen_perplexity": 24.23739316666231,
+  "unigram_entropy": 8.525707967580562,
+  "distinct_2": 0.2811891109502867,
+  "mauve": 0.9304232651173044,
+  "tokens_per_sec": 214.07141567926027,
   "model": "ar"
 }
