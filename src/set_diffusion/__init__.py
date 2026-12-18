@@ -212,8 +212,10 @@ def prompt(argv: list[str] | None = None) -> None:
         live.draw("".join(tok.decode_text(torch.tensor([revealed[p]])) if p in revealed else mask
                           for p in range(last + 1)))
 
-    out = model.generate_window(ids[None].to(device), args.tokens, window, parallel,
-                                args.temperature, args.top_k, callback=show if live else None)
+    out = model.generate(
+        ids[None].to(device), args.tokens, args.temperature, args.top_k,
+        callback=show if live else None, window=window, parallel=parallel,
+    )
     final = tok.decode_text(out[0].cpu())
     if live:
         live.draw(final)

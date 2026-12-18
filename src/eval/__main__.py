@@ -53,6 +53,14 @@ class Evaluation:
             "--block-size", type=int, default=None,
             help="block diffusion tokens denoised together; default is the trained size. 1 is next-token generation",
         )
+        common.add_argument(
+            "--window", type=int, default=None,
+            help="set diffusion positions predicted together; default is the trained lookahead. 1 with --parallel 1 is next-token generation",
+        )
+        common.add_argument(
+            "--parallel", type=int, default=None,
+            help="set diffusion tokens kept per step; default is the trained S",
+        )
         common.add_argument("--seed", type=int, default=0)
         common.add_argument("--batch-size", type=int, default=8, help="continuation batch; prompts are grouped by length")
         common.add_argument("--scorer", default=None, help="causal LM for perplexity; overrides the language preset")
@@ -164,6 +172,8 @@ class Evaluation:
                 top_p=self.args.top_p,
                 num_steps=self.args.num_steps,
                 block_size=self.args.block_size,
+                window=self.args.window,
+                parallel=self.args.parallel,
             )
             for task in self.tasks():
                 if task == "generate":

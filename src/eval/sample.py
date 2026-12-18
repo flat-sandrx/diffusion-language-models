@@ -28,6 +28,8 @@ class Sampler:
         top_p: float | None,
         num_steps: int,
         block_size: int | None = None,
+        window: int | None = None,
+        parallel: int | None = None,
     ):
         self.model = model
         self.name = name
@@ -38,6 +40,8 @@ class Sampler:
         self.top_p = top_p
         self.num_steps = num_steps
         self.block_size = block_size
+        self.window = window
+        self.parallel = parallel
 
     def generate(self, texts: list[str], *, tokens: int, prompt_tokens: int, batch_size: int) -> list[dict]:
         """Prefix continuation. Records the human continuation of the same length budget."""
@@ -162,6 +166,10 @@ class Sampler:
         if self.name == "block":
             return self.model.generate(
                 prompts, num_steps=self.num_steps, block_size=self.block_size, **kwargs,
+            )
+        if self.name == "set":
+            return self.model.generate(
+                prompts, window=self.window, parallel=self.parallel, **kwargs,
             )
         return self.model.generate(prompts, **kwargs)
 

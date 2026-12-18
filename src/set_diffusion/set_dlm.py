@@ -39,6 +39,8 @@ class SetDLM(nn.Module):
         dropout: float = 0.1,
         norm_first: bool = True,
         weight_tying: bool = False,
+        S: float = 8,
+        nov: float | None = None,
     ):
         super().__init__()
         if not 0 <= pad_token_id < vocab_size:
@@ -47,12 +49,19 @@ class SetDLM(nn.Module):
             raise ValueError(f"mask_token_id must be in [0, vocab_size), got {mask_token_id}")
         if pad_token_id == mask_token_id:
             raise ValueError("pad_token_id and mask_token_id must differ")
+        if S < 1:
+            raise ValueError(f"S must be >= 1, got {S}")
 
         self.vocab_size = vocab_size
         self.pad_token_id = pad_token_id
         self.mask_token_id = mask_token_id
         self.max_pos = max_pos
         self.weight_tying = weight_tying
+        # trained decoding defaults: keep S tokens per step, look ahead nov positions
+        self.S = float(S)
+        self.nov = float(2 * S if nov is None else nov)
+        if self.nov < 1:
+            raise ValueError(f"nov must be >= 1, got {self.nov}")
         self.emb = nn.Embedding(vocab_size, d, padding_idx=pad_token_id)
         self.pos_emb = RotaryPositionEncoding(d // h, max_pos)
         layer = TransformerEncoderLayer(
@@ -122,68 +131,47 @@ class SetDLM(nn.Module):
         """exp of the mean masked-position NLL."""
         return math.exp(loss)
 
-    @torch.no_grad()
-    def generate_window(
+    def decode_window(self, window: int | None, parallel: int | None) -> tuple[int, int]:
+        """Resolve generate() window and parallel; None means the trained nov and S."""
+        if window is None:
+            window = int(self.nov)
+        if parallel is None:
+            parallel = int(self.S)
+        if window < 1:
+            raise ValueError(f"window must be >= 1, got {window}")
+        if parallel < 1:
+            raise ValueError(f"parallel must be >= 1, got {parallel}")
+        return min(window, self.max_pos), parallel
+
+    @staticmethod
+    def _first_open(revealed: dict[int, int], end: int) -> int | None:
+        for p in range(end):
+            if p not in revealed:
+                return p
+        return None
+
+    @staticmethod
+    def _eos_cut(revealed: dict[int, int], prompt_len: int, eos_token_id: int | None) -> int | None:
+        """First EOS at or after the prompt, once every earlier position is filled."""
+        if eos_token_id is None:
+            return None
+        p = prompt_len
+        while p in revealed:
+            if revealed[p] == eos_token_id:
+                return p
+            p += 1
+        return None
+
+    def _window_finished(
         self,
-        input_ids: torch.Tensor,
-        max_new_tokens: int = 100,
-        window: int = 16,
-        parallel: int = 4,
-        temperature: float = 1.0,
-        top_k: int | None = None,
-        top_p: float | None = None,
-        callback=None,
-    ) -> torch.Tensor:
-        """Sliding-window sampling of a single (1, t) prompt, several tokens per step.
-
-        The window holds the first `window` positions from the first unrevealed one; every
-        unrevealed position in it can be predicted. Each step queries all of them in one
-        pass (each query sees the revealed tokens and itself, never the other queries, as in
-        training), samples a token for each and keeps the `parallel` most confident ones.
-        Tokens are revealed in the order they are kept, like the permuted content in training.
-        Once the context exceeds max_pos, the oldest positions are dropped and RoPE positions shift.
-
-        callback, if given, is called as callback(revealed, queried) before every step and once
-        at the end: revealed maps position -> token id, queried lists the window's open positions.
-        """
-        if input_ids.size(0) != 1:
-            raise ValueError("generate_window supports a single prompt")
-        if temperature < 0:
-            raise ValueError("temperature must be non-negative")
-        window = max(1, min(window, self.max_pos))
-        parallel = max(1, parallel)
-        self.eval()
-        dev = input_ids.device
-        revealed = dict(enumerate(input_ids[0].tolist()))
-        order = list(revealed)  # positions in the order they were revealed
-        end = input_ids.size(1) + max_new_tokens
-
-        while len(revealed) < end:
-            first = next(p for p in range(end) if p not in revealed)
-            queried = [p for p in range(first, min(first + window, end)) if p not in revealed]
-            if callback is not None:
-                callback(revealed, queried)
-            base = max(0, first + window - self.max_pos)
-            content = [p for p in order if p >= base]
-            C, Q = len(content), len(queried)
-
-            inputs = torch.tensor([revealed[p] for p in content] + [self.mask_token_id] * Q, device=dev)[None]
-            pos = torch.tensor([p - base for p in content + queried], device=dev)[None]
-            mask = torch.zeros(C + Q, C + Q, dtype=torch.bool, device=dev)
-            mask[:C, :C] = torch.tril(torch.ones(C, C, dtype=torch.bool, device=dev))
-            mask[C:, :C] = True
-            mask[C:, C:] = torch.eye(Q, dtype=torch.bool, device=dev)
-
-            logits = self._suppress_mask_logit(self(inputs, pos, mask)[0, C:])  # (Q, vocab)
-            sampled = sample_logits(logits, temperature, top_k, top_p)  # (Q, 1)
-            conf = F.softmax(logits, dim=-1).gather(-1, sampled)[:, 0]
-            for i in conf.topk(min(parallel, Q, end - len(revealed))).indices.tolist():
-                revealed[queried[i]] = int(sampled[i, 0])
-                order.append(queried[i])
-
-        if callback is not None:
-            callback(revealed, [])
-        return torch.tensor([[revealed[p] for p in range(end)]], device=dev)
+        revealed: dict[int, int],
+        prompt_len: int,
+        end: int,
+        eos_token_id: int | None,
+    ) -> bool:
+        if len(revealed) >= end:
+            return True
+        return self._eos_cut(revealed, prompt_len, eos_token_id) is not None
 
     @torch.no_grad()
     def infill(
@@ -195,11 +183,11 @@ class SetDLM(nn.Module):
         top_p: float | None = None,
         parallel: int = 4,
     ) -> torch.Tensor:
-        """Fill positions where ``mask`` is True, conditioning on every other token.
+        """Fill positions where mask is True, conditioning on every other token.
 
         Revealed tokens (prefix and suffix) are the content. Each step queries the
         still-hidden positions in one pass: a query sees the revealed tokens and
-        itself, never the other queries, as in training. The ``parallel`` most
+        itself, never the other queries, as in training. The parallel most
         confident samples are committed, then the queries are run again.
         """
         if input_ids.ndim != 2 or input_ids.size(0) != 1:
@@ -267,62 +255,99 @@ class SetDLM(nn.Module):
         top_p: float | None = None,
         eos_token_id: int | None = None,
         callback=None,
+        window: int | None = None,
+        parallel: int | None = None,
     ) -> torch.Tensor:
-        """Extend (B, t) prompt ids left to right, one token per step, with a KV cache.
+        """Extend (B, t) prompts by sliding-window sampling.
 
-        Same layout as training with the identity order: the content half is causal,
-        so its K/V are cached once. The query for position t attends the cached
-        content plus itself, without being written to the cache. Once the context
-        reaches max_pos it slides over the last max_pos - 1 ids; RoPE positions
-        shift with the window, so the cache is rebuilt at every step from then on.
+        Each step queries the open positions in the next window slots and
+        keeps the parallel most confident samples. Defaults are the trained
+        nov and S. window=1 is next-token generation.
 
-        callback, if given, is called with the (B, t + n) ids after each new token.
+        Stops at max_new_tokens or EOS. callback(revealed, queried) is for a
+        single prompt.
         """
+        if input_ids.ndim != 2:
+            raise ValueError("input_ids must have shape (batch, seq)")
         if temperature < 0:
             raise ValueError("temperature must be non-negative")
+        if max_new_tokens < 0:
+            raise ValueError("max_new_tokens must be non-negative")
+        if callback is not None and input_ids.size(0) != 1:
+            raise ValueError("generate callback supports a single prompt")
+        window, parallel = self.decode_window(window, parallel)
         self.eval()
-        self.encoder.init_cache(input_ids.size(0), self.max_pos, device=input_ids.device,
-                                dtype=self.emb.weight.dtype)
-        try:
-            return self._generate_cached(
-                input_ids, max_new_tokens, temperature, top_k, top_p, eos_token_id, callback,
-            )
-        finally:
-            self.encoder.release_cache()
+        if max_new_tokens == 0:
+            return input_ids
 
-    def _generate_cached(
-        self, input_ids, max_new_tokens, temperature, top_k, top_p=None, eos_token_id=None, callback=None,
-    ):
-        L, B, dev = self.max_pos, input_ids.size(0), input_ids.device
-        cached_start = 0
-        for _ in range(max_new_tokens):
-            start = max(0, input_ids.size(1) - (L - 1))
-            if start != cached_start:
-                self.encoder.reset_cache()
-                cached_start = start
-            window = input_ids[:, start:]
-            c, t = self.encoder.cache_len, window.size(1)
+        B, dev = input_ids.size(0), input_ids.device
+        prompt_lens = [input_ids.size(1)] * B
+        revealed = [dict(enumerate(row)) for row in input_ids.tolist()]
+        order = [list(range(n)) for n in prompt_lens]
+        ends = [n + max_new_tokens for n in prompt_lens]
 
-            # content tokens not yet cached: attend to all cached keys, causal among themselves
-            if c < t:
-                n = t - c
-                mask = torch.cat((torch.ones(n, c, dtype=torch.bool, device=dev),
-                                  torch.tril(torch.ones(n, n, dtype=torch.bool, device=dev))), dim=1)
-                pos = torch.arange(c, t, device=dev).expand(B, n)
-                self.encoder(self.emb(window[:, c:]), attn_mask=mask, use_cache=True,
-                             qk_encoder=self.pos_emb.encode_qk, pos=pos)
-
-            # query at position t: sees the cached content and itself
-            q = torch.full((B, 1), self.mask_token_id, dtype=torch.long, device=dev)
-            pos = torch.full((B, 1), t, dtype=torch.long, device=dev)
-            past = [layer.self_attn.cache.view() for layer in self.encoder.layers]
-            x = self.encoder(self.emb(q), use_cache=False, past_kv=past,
-                            qk_encoder=self.pos_emb.encode_qk, pos=pos)
-            logits = self._suppress_mask_logit(self.head(self.norm(x))[:, 0])
-            next_id = sample_logits(logits, temperature, top_k, top_p)
-            input_ids = torch.cat((input_ids, next_id), dim=1)
-            if callback is not None:
-                callback(input_ids)
-            if eos_token_id is not None and (next_id == eos_token_id).all():
+        while True:
+            active = [
+                b for b in range(B)
+                if not self._window_finished(revealed[b], prompt_lens[b], ends[b], eos_token_id)
+            ]
+            if not active:
                 break
-        return input_ids
+
+            packed = []
+            for b in active:
+                first = self._first_open(revealed[b], ends[b])
+                queried = [p for p in range(first, min(first + window, ends[b])) if p not in revealed[b]]
+                if callback is not None:
+                    callback(revealed[b], queried)
+                base = max(0, first + window - self.max_pos)
+                content = [p for p in order[b] if p >= base]
+                packed.append((b, content, queried, base, first))
+
+            Cmax = max(len(content) for _, content, _, _, _ in packed)
+            Qmax = max(len(queried) for _, _, queried, _, _ in packed)
+            T = Cmax + Qmax
+            n = len(packed)
+            inputs = torch.full((n, T), self.pad_token_id, dtype=torch.long, device=dev)
+            pos = torch.zeros(n, T, dtype=torch.long, device=dev)
+            mask = torch.zeros(n, 1, T, T, dtype=torch.bool, device=dev)
+
+            for i, (b, content, queried, base, _) in enumerate(packed):
+                C, Q = len(content), len(queried)
+                if C:
+                    inputs[i, :C] = torch.tensor([revealed[b][p] for p in content], device=dev)
+                    pos[i, :C] = torch.tensor([p - base for p in content], device=dev)
+                    mask[i, 0, :C, :C] = torch.tril(torch.ones(C, C, dtype=torch.bool, device=dev))
+                inputs[i, Cmax:Cmax + Q] = self.mask_token_id
+                pos[i, Cmax:Cmax + Q] = torch.tensor([p - base for p in queried], device=dev)
+                if C:
+                    mask[i, 0, Cmax:Cmax + Q, :C] = True
+                mask[i, 0, Cmax:Cmax + Q, Cmax:Cmax + Q] = torch.eye(Q, dtype=torch.bool, device=dev)
+                # padded slots keep a self-loop so attention never sees an empty key set
+                for pad_at in list(range(C, Cmax)) + list(range(Cmax + Q, T)):
+                    mask[i, 0, pad_at, pad_at] = True
+
+            logits = self._suppress_mask_logit(self(inputs, pos, mask)[:, Cmax:])  # (n, Qmax, vocab)
+            for i, (b, _, queried, _, _) in enumerate(packed):
+                Q = len(queried)
+                row_logits = logits[i, :Q]
+                sampled = sample_logits(row_logits, temperature, top_k, top_p)
+                conf = F.softmax(row_logits, dim=-1).gather(-1, sampled)[:, 0]
+                remaining = ends[b] - len(revealed[b])
+                for j in conf.topk(min(parallel, Q, remaining)).indices.tolist():
+                    revealed[b][queried[j]] = int(sampled[j, 0])
+                    order[b].append(queried[j])
+
+        if callback is not None:
+            callback(revealed[0], [])
+
+        rows = []
+        for b in range(B):
+            cut = self._eos_cut(revealed[b], prompt_lens[b], eos_token_id)
+            last = cut if cut is not None else ends[b] - 1
+            rows.append([revealed[b][p] for p in range(last + 1)])
+        width = max(len(row) for row in rows)
+        out = torch.full((B, width), self.pad_token_id, dtype=torch.long, device=dev)
+        for b, row in enumerate(rows):
+            out[b, :len(row)] = torch.tensor(row, dtype=torch.long, device=dev)
+        return out

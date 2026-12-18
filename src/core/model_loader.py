@@ -46,7 +46,7 @@ def build_model(
     w, k = get_wk(seq_len, S, nov if nov is not None else 2 * S)
     net = SetDLM(vocab, pad_token_id=pad_id, mask_token_id=mask_id,
                  d=d_model, h=heads, n_layers=layers, max_pos=seq_len, dropout=dropout,
-                 norm_first=True, weight_tying=weight_tying)
+                 norm_first=True, weight_tying=weight_tying, S=S, nov=nov)
     return net, {"w": w, "k": k, "mask_id": mask_id}
 
 

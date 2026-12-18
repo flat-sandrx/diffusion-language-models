@@ -28,6 +28,24 @@ def main(argv: list[str] | None = None) -> None:
         default=10,
         help="block diffusion: first-hitting steps per block; each step unmasks one token",
     )
+    ap.add_argument(
+        "--block-size",
+        type=int,
+        default=None,
+        help="block diffusion tokens denoised together; default is the trained size",
+    )
+    ap.add_argument(
+        "--window",
+        type=int,
+        default=None,
+        help="set diffusion positions predicted together; default is the trained lookahead",
+    )
+    ap.add_argument(
+        "--parallel",
+        type=int,
+        default=None,
+        help="set diffusion tokens kept per step; default is the trained S",
+    )
     ap.add_argument("--samples", type=int, default=1)
     ap.add_argument("--seed", type=int, default=None)
     a = ap.parse_args(argv)
@@ -44,9 +62,13 @@ def main(argv: list[str] | None = None) -> None:
     if a.model == "ar":
         out = model.generate(ids, eos_token_id=tok.eos_token_id, **kwargs)
     elif a.model == "block":
-        out = model.generate(ids, eos_token_id=tok.eos_token_id, num_steps=a.num_steps, **kwargs)
+        out = model.generate(
+            ids, eos_token_id=tok.eos_token_id, num_steps=a.num_steps, block_size=a.block_size, **kwargs,
+        )
     else:
-        out = model.generate(ids, eos_token_id=tok.eos_token_id, **kwargs)
+        out = model.generate(
+            ids, eos_token_id=tok.eos_token_id, window=a.window, parallel=a.parallel, **kwargs,
+        )
 
     for row in out.cpu():
         print(tok.decode(row, skip_special_tokens=True))
