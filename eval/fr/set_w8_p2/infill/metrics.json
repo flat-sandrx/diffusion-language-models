@@ -1,0 +1,12 @@
+{
+  "task": "infill",
+  "n": 1024,
+  "n_restricted": 0,
+  "scorer": "lightonai/pagnol-large",
+  "bertscore_model": "xlm-roberta-base",
+  "chrf": 22.47349261428902,
+  "bertscore_f1": 0.8237295301514678,
+  "doc_perplexity": 35.96696485206485,
+  "tokens_per_sec": 1103.331386129974,
+  "model": "set"
+}
