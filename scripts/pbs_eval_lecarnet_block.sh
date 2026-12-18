@@ -50,7 +50,7 @@ uv run --project "${REPO}" --frozen python -m eval run \
     --task both --language fr \
     --dataset "${DATASET}" --val-split validation --n 1024 \
     --tokens 128 --prompt-tokens 32 --span-frac 0.2 \
-    --temperature 1.0 --num-steps 10 --block-size "${BLOCK_SIZE}" --seed 0 --batch-size 32 \
+    --temperature 1.0 --num-steps 10 --block-size "${BLOCK_SIZE}" --seed 0 --batch-size 8 \
     --scorer lightonai/pagnol-large --mauve-model camembert-base \
     --model block --checkpoint "${CHECKPOINT}" \
     --out "${OUT}" ${EXTRA:-} \
